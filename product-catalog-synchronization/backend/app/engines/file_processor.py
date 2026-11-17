@@ -1,21 +1,27 @@
+
 """File loading and initial extraction for CSV and Excel files.
 
-PDF support will be added in a later phase.
+Supports:
+- CSV files with common encodings and delimiters
+- Excel .xlsx files using openpyxl
+- Legacy Excel .xls files using xlrd
+- File paths, bytes and in-memory uploaded files
+
+PDF processing is handled by PDFProcessor.
 """
 
 from __future__ import annotations
 
 import io
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
-import polars as pl
 import pandas as pd
+import polars as pl
 
 from app.models.product import ProductRecord
 
 
-# Standard system fields that users map source columns onto
 SYSTEM_FIELDS = [
     "sku",
     "product_id",
@@ -33,66 +39,212 @@ SYSTEM_FIELDS = [
 
 
 class FileProcessor:
-    """Loads CSV / Excel files into a list of ProductRecord objects."""
+    """Loads CSV / Excel files into ProductRecord objects."""
 
     SUPPORTED_EXTENSIONS = {".csv", ".xlsx", ".xls", ".pdf"}
 
     def __init__(self, source: str = "supplier"):
-        """
-        Args:
-            source: "supplier" or "woobe"
-        """
         if source not in ("supplier", "woobe"):
             raise ValueError("source must be 'supplier' or 'woobe'")
         self.source = source
 
     def detect_format(self, file_path: str | Path) -> str:
-        """Detect file format from extension."""
-        path = Path(file_path)
-        ext = path.suffix.lower()
+        ext = Path(file_path).suffix.lower()
+
         if ext == ".csv":
             return "csv"
         if ext in (".xlsx", ".xls"):
             return "excel"
         if ext == ".pdf":
             return "pdf"
-        raise ValueError(f"Unsupported file format: {ext}. Supported: CSV, XLSX, XLS")
+
+        raise ValueError(
+            f"Unsupported file format: {ext}. "
+            "Supported formats: CSV, XLSX, XLS."
+        )
+
+    def _get_file_bytes(self, file_path) -> bytes:
+        """Read uploaded files safely without relying on stream position."""
+
+        if isinstance(file_path, bytes):
+            return file_path
+
+        if isinstance(file_path, bytearray):
+            return bytes(file_path)
+
+        if isinstance(file_path, io.BytesIO):
+            return file_path.getvalue()
+
+        if hasattr(file_path, "read"):
+            if hasattr(file_path, "seek"):
+                file_path.seek(0)
+
+            data = file_path.read()
+
+            if hasattr(file_path, "seek"):
+                file_path.seek(0)
+
+            return data
+
+        raise ValueError("Invalid file input. Expected a path or file bytes.")
+
+    def _load_csv(self, file_data) -> pd.DataFrame:
+        """Read CSV files with encoding and delimiter detection."""
+
+        encodings = ["utf-8-sig", "utf-8", "cp1252", "latin1"]
+        last_error = None
+
+        for encoding in encodings:
+            try:
+                return pd.read_csv(
+                    file_data,
+                    dtype=object,
+                    encoding=encoding,
+                    sep=None,
+                    engine="python",
+                )
+            except (UnicodeDecodeError, pd.errors.ParserError) as exc:
+                last_error = exc
+
+                if hasattr(file_data, "seek"):
+                    file_data.seek(0)
+
+        raise ValueError(f"Unable to read CSV file: {last_error}")
+
+    def _load_excel(
+        self,
+        file_data,
+        extension: str,
+    ) -> pd.DataFrame:
+        """Read modern and legacy Excel files using the correct engine."""
+
+        if extension == ".xlsx":
+            engine = "openpyxl"
+        elif extension == ".xls":
+            engine = "xlrd"
+        else:
+            raise ValueError(f"Unsupported Excel extension: {extension}")
+
+        try:
+            return pd.read_excel(
+                file_data,
+                engine=engine,
+                dtype=object,
+            )
+        except ImportError as exc:
+            raise ValueError(
+                f"Missing Excel dependency for {extension} files. "
+                f"Install the required package: "
+                f"{'openpyxl' if extension == '.xlsx' else 'xlrd'}"
+            ) from exc
+        except Exception as exc:
+            raise ValueError(f"Unable to read Excel file: {exc}") from exc
+
+    def _to_polars(self, dataframe: pd.DataFrame) -> pl.DataFrame:
+        """Convert pandas data safely into a Polars DataFrame."""
+
+        if dataframe is None:
+            raise ValueError("The uploaded file could not be read.")
+
+        if dataframe.empty and len(dataframe.columns) == 0:
+            raise ValueError("The uploaded file contains no columns.")
+
+        # Normalize and make column names unique.
+        original_columns = [
+            str(column).strip() if column is not None else ""
+            for column in dataframe.columns
+        ]
+
+        seen = {}
+        clean_columns = []
+
+        for column in original_columns:
+            name = column or "unnamed_column"
+
+            if name in seen:
+                seen[name] += 1
+                name = f"{name}_{seen[name]}"
+            else:
+                seen[name] = 0
+
+            clean_columns.append(name)
+
+        dataframe.columns = clean_columns
+
+        # Convert missing values to None.
+        data = {}
+
+        for column in dataframe.columns:
+            values = []
+
+            for value in dataframe[column].tolist():
+                if pd.isna(value):
+                    values.append(None)
+                elif hasattr(value, "item"):
+                    values.append(value.item())
+                else:
+                    values.append(value)
+
+            data[column] = values
+
+        try:
+            return pl.DataFrame(
+                data,
+                infer_schema_length=None,
+                strict=False,
+            )
+        except Exception as exc:
+            raise ValueError(
+                f"Unable to convert uploaded file into a DataFrame: {exc}"
+            ) from exc
 
     def load_dataframe(
         self,
-        file_path: str | Path | bytes | io.BytesIO,
+        file_path,
         file_name: Optional[str] = None,
     ) -> pl.DataFrame:
-        """Load a CSV or Excel file into a Polars DataFrame.
+        """Load a CSV or Excel file from disk or memory."""
 
-        Supports file path, bytes, or BytesIO.
-        """
         if isinstance(file_path, (str, Path)):
             path = Path(file_path)
-            ext = path.suffix.lower()
-            if ext == ".csv":
-                return pl.read_csv(path, infer_schema_length=10000, ignore_errors=True)
-            if ext in (".xlsx", ".xls"):
-                # Polars has good Excel support via openpyxl / xlsx2csv
-                return pl.read_excel(path, engine="openpyxl")
-            raise ValueError(f"Unsupported extension: {ext}")
 
-        # In-memory bytes
-        if isinstance(file_path, bytes):
-            file_path = io.BytesIO(file_path)
+            if not path.exists():
+                raise FileNotFoundError(f"File not found: {path}")
 
-        if file_name is None:
-            raise ValueError("file_name is required when loading from bytes")
+            extension = path.suffix.lower()
 
-        ext = Path(file_name).suffix.lower()
-        if ext == ".csv":
-            return pl.read_csv(file_path, infer_schema_length=10000, ignore_errors=True)
-        if ext in (".xlsx", ".xls"):
-            return pl.read_excel(file_path, engine="openpyxl")
-        raise ValueError(f"Unsupported extension: {ext}")
+            if extension not in self.SUPPORTED_EXTENSIONS - {".pdf"}:
+                raise ValueError(f"Unsupported extension: {extension}")
+
+            file_data = path
+        else:
+            if not file_name:
+                raise ValueError(
+                    "file_name is required when loading uploaded files."
+                )
+
+            extension = Path(file_name).suffix.lower()
+
+            if extension not in self.SUPPORTED_EXTENSIONS - {".pdf"}:
+                raise ValueError(f"Unsupported extension: {extension}")
+
+            file_data = io.BytesIO(self._get_file_bytes(file_path))
+
+        if extension == ".csv":
+            dataframe = self._load_csv(file_data)
+
+        elif extension in (".xlsx", ".xls"):
+            dataframe = self._load_excel(file_data, extension)
+
+        else:
+            raise ValueError(f"Unsupported extension: {extension}")
+
+        if dataframe.empty:
+            raise ValueError("The uploaded file contains no product rows.")
+
+        return self._to_polars(dataframe)
 
     def get_columns(self, df: pl.DataFrame) -> list[str]:
-        """Return list of column names."""
         return df.columns
 
     def apply_column_mapping(
@@ -100,83 +252,86 @@ class FileProcessor:
         df: pl.DataFrame,
         column_mapping: dict[str, str],
     ) -> pl.DataFrame:
-        """Rename source columns according to the user-provided mapping.
+        """Map source columns to standard system fields."""
 
-        column_mapping maps: source_column_name -> system_field_name
-        """
-        # Only keep columns that are mapped, and rename them
-        rename_map = {
-            src: sys for src, sys in column_mapping.items() if src in df.columns
-        }
+        rename_map = {}
+
+        for source_column, system_field in column_mapping.items():
+            if source_column in df.columns:
+                if system_field not in SYSTEM_FIELDS:
+                    continue
+
+                if system_field not in rename_map.values():
+                    rename_map[source_column] = system_field
+
         if not rename_map:
-            # If nothing mapped, try auto-detection heuristics
             return self._auto_map_columns(df)
 
-        selected = list(rename_map.keys())
-        return df.select(selected).rename(rename_map)
+        return df.select(list(rename_map.keys())).rename(rename_map)
 
     def _auto_map_columns(self, df: pl.DataFrame) -> pl.DataFrame:
-        """Best-effort automatic column mapping based on common header names."""
-        lower_cols = {c.lower().strip(): c for c in df.columns}
-        mapping: dict[str, str] = {}
+        """Automatically detect common supplier column headers."""
 
-        # SKU heuristics
-        for candidate in ("sku", "product code", "product_code", "item code", "item_code", "code"):
-            if candidate in lower_cols:
-                mapping[lower_cols[candidate]] = "sku"
-                break
+        lower_cols = {
+            str(column).lower().strip().replace("_", " "): column
+            for column in df.columns
+        }
 
-        # Product ID
-        for candidate in ("id", "product id", "product_id", "item id"):
-            if candidate in lower_cols and lower_cols[candidate] not in mapping:
-                mapping[lower_cols[candidate]] = "product_id"
-                break
+        candidates = {
+            "sku": [
+                "sku", "product code", "item code", "code",
+                "supplier code", "article number",
+            ],
+            "product_id": [
+                "id", "product id", "item id",
+            ],
+            "title": [
+                "title", "name", "product name",
+                "description", "product description",
+            ],
+            "regular_price": [
+                "regular price", "price", "selling price",
+                "list price", "unit price",
+            ],
+            "sale_price": [
+                "sale price", "discount price", "promo price",
+            ],
+            "brand": [
+                "brand", "brands", "manufacturer",
+            ],
+            "size": [
+                "size", "sizes",
+            ],
+            "colour": [
+                "colour", "color", "colours", "colors",
+            ],
+            "status": [
+                "status", "product status",
+            ],
+            "product_type": [
+                "type", "product type",
+            ],
+            "model": [
+                "model", "model number",
+            ],
+            "parent_sku": [
+                "parent sku", "parent product sku",
+            ],
+        }
 
-        # Title / Name
-        for candidate in ("title", "name", "product name", "product_name", "description", "product description"):
-            if candidate in lower_cols:
-                mapping[lower_cols[candidate]] = "title"
-                break
+        mapping = {}
 
-        # Prices
-        for candidate in ("regular price", "regular_price", "price", "selling price", "list price"):
-            if candidate in lower_cols:
-                mapping[lower_cols[candidate]] = "regular_price"
-                break
+        for system_field, names in candidates.items():
+            for candidate in names:
+                if candidate in lower_cols:
+                    source_column = lower_cols[candidate]
 
-        for candidate in ("sale price", "sale_price", "discount price", "promo price"):
-            if candidate in lower_cols:
-                mapping[lower_cols[candidate]] = "sale_price"
-                break
+                    if source_column not in mapping:
+                        mapping[source_column] = system_field
 
-        # Brand
-        for candidate in ("brand", "brands", "manufacturer"):
-            if candidate in lower_cols:
-                mapping[lower_cols[candidate]] = "brand"
-                break
-
-        # Size / Colour
-        for candidate in ("size", "sizes"):
-            if candidate in lower_cols:
-                mapping[lower_cols[candidate]] = "size"
-                break
-        for candidate in ("colour", "color", "colours", "colors"):
-            if candidate in lower_cols:
-                mapping[lower_cols[candidate]] = "colour"
-                break
-
-        # Status / Type
-        for candidate in ("status", "product status"):
-            if candidate in lower_cols:
-                mapping[lower_cols[candidate]] = "status"
-                break
-        for candidate in ("type", "product type", "product_type"):
-            if candidate in lower_cols:
-                mapping[lower_cols[candidate]] = "product_type"
-                break
+                    break
 
         if not mapping:
-            # Fallback: keep original columns (caller must map later)
             return df
 
         return df.select(list(mapping.keys())).rename(mapping)
@@ -186,28 +341,35 @@ class FileProcessor:
         df: pl.DataFrame,
         column_mapping: Optional[dict[str, str]] = None,
     ) -> list[ProductRecord]:
-        """Convert a DataFrame into a list of ProductRecord objects."""
+
         if column_mapping:
             df = self.apply_column_mapping(df, column_mapping)
         else:
             df = self._auto_map_columns(df)
 
-        # Ensure we have a consistent set of columns
-        for col in SYSTEM_FIELDS:
-            if col not in df.columns:
-                df = df.with_columns(pl.lit(None).alias(col))
+        # Add missing system fields.
+        missing_fields = [
+            pl.lit(None).alias(field)
+            for field in SYSTEM_FIELDS
+            if field not in df.columns
+        ]
 
-        records: list[ProductRecord] = []
-        # Convert to list of dicts for easy iteration
-        rows = df.to_dicts()
+        if missing_fields:
+            df = df.with_columns(missing_fields)
 
-        for idx, row in enumerate(rows):
-            # Keep original raw data for non-mapped columns if present
-            raw = {k: v for k, v in row.items() if k not in SYSTEM_FIELDS or v is not None}
+        records = []
+
+        for index, row in enumerate(df.to_dicts()):
+
+            raw = {
+                key: value
+                for key, value in row.items()
+                if key not in SYSTEM_FIELDS or value is not None
+            }
 
             record = ProductRecord(
                 source=self.source,
-                row_index=idx + 1,  # 1-based
+                row_index=index + 1,
                 sku=row.get("sku"),
                 product_id=row.get("product_id"),
                 title=row.get("title"),
@@ -223,23 +385,40 @@ class FileProcessor:
                 attributes={},
                 raw_data=raw,
             )
+
             records.append(record)
 
         return records
 
     def process(
         self,
-        file_path: str | Path | bytes | io.BytesIO,
+        file_path,
         column_mapping: Optional[dict[str, str]] = None,
         file_name: Optional[str] = None,
     ) -> list[ProductRecord]:
-        """High-level convenience method: load + map + convert to records."""
-        # Route PDFs to the PDF extraction pipeline
-        name = file_name or (str(file_path) if isinstance(file_path, (str, Path)) else "")
+        """Load, map and convert uploaded files into product records."""
+
+        name = file_name or (
+            str(file_path)
+            if isinstance(file_path, (str, Path))
+            else ""
+        )
+
         if name.lower().endswith(".pdf"):
             from app.engines.pdf_processor import PDFProcessor
+
             return PDFProcessor(source=self.source).process(
-                file_path, column_mapping=column_mapping, file_name=file_name
+                file_path,
+                column_mapping=column_mapping,
+                file_name=file_name,
             )
-        df = self.load_dataframe(file_path, file_name=file_name)
-        return self.to_product_records(df, column_mapping=column_mapping)
+
+        df = self.load_dataframe(
+            file_path,
+            file_name=file_name,
+        )
+
+        return self.to_product_records(
+            df,
+            column_mapping=column_mapping,
+        )
