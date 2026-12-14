@@ -70,10 +70,11 @@ import { CommonModule } from '@angular/common';
       }
       .sidenav {
         width: 260px;
-        background: #0f172a;
-        color: #e2e8f0;
+        background: #ffffff;
+        color: #334155;
         display: flex;
         flex-direction: column;
+        border-right: 1px solid #e2e8f0;
       }
       .brand {
         display: flex;
@@ -82,7 +83,7 @@ import { CommonModule } from '@angular/common';
         padding: 20px 16px;
         font-weight: 600;
         font-size: 1.1rem;
-        border-bottom: 1px solid #1e293b;
+        border-bottom: 1px solid #e2e8f0;
       }
       .brand mat-icon {
         color: #38bdf8;
@@ -93,11 +94,11 @@ import { CommonModule } from '@angular/common';
         border-radius: 8px;
       }
       mat-nav-list a.active {
-        background: #1e293b;
-        color: #f8fafc !important;
+        background: #eff6ff;
+        color: #1d4ed8 !important;
       }
       mat-nav-list a:hover {
-        background: #1e293b;
+        background: #f8fafc;
       }
       .sidenav-footer {
         margin-top: auto;
@@ -109,6 +110,9 @@ import { CommonModule } from '@angular/common';
         position: sticky;
         top: 0;
         z-index: 10;
+        background: #ffffff !important;
+        color: #0f172a !important;
+        border-bottom: 1px solid #e2e8f0;
       }
       .page-title {
         font-weight: 500;

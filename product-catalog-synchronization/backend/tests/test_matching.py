@@ -10,10 +10,12 @@ from app.engines.normalizer import ProductNormalizer
 from app.engines.matcher import MatchingEngine
 
 
-def _make_record(source, sku, title, brand=None, size=None, colour=None, price=None):
+def _make_record(
+    source, sku, title, brand=None, size=None, colour=None, price=None, row_index=1
+):
     return ProductRecord(
         source=source,
-        row_index=1,
+        row_index=row_index,
         sku=sku,
         title=title,
         brand=brand,
@@ -41,6 +43,23 @@ def test_exact_sku_match():
     assert results[0].status.value == "PRICE_CHANGED"
 
 
+def test_price_jump_on_exact_sku_is_applied_automatically():
+    normalizer = ProductNormalizer()
+    matcher = MatchingEngine(price_jump_percent=30.0)
+    supplier = normalizer.normalize_dataset([
+        _make_record("supplier", "ABC-123", "Test Boot", price=200.0)
+    ])
+    woobe = normalizer.normalize_dataset([
+        _make_record("woobe", "ABC-123", "Test Boot", price=100.0)
+    ])
+
+    result = matcher.match_all(supplier, woobe)[0]
+
+    assert result.status.value == "PRICE_CHANGED"
+    assert result.requires_review is False
+    assert result.price_jump_exceeded is False
+
+
 def test_duplicate_sku():
     normalizer = ProductNormalizer()
     matcher = MatchingEngine()
@@ -57,6 +76,25 @@ def test_duplicate_sku():
     assert all(r.status.value == "DUPLICATE_SKU" for r in results)
 
 
+def test_duplicate_exact_woobe_skus_each_get_an_automatic_match():
+    normalizer = ProductNormalizer()
+    matcher = MatchingEngine()
+    supplier = normalizer.normalize_dataset([
+        _make_record("supplier", "55M-Y-7", "Widget", price=19.95)
+    ])
+    woobe = normalizer.normalize_dataset([
+        _make_record("woobe", "55M-Y-7", "Widget", price=10, row_index=2),
+        _make_record("woobe", "55M-Y-7", "Widget", price=12, row_index=3),
+    ])
+
+    results = matcher.match_all(supplier, woobe)
+
+    assert len(results) == 2
+    assert [result.woobe_product.row_index for result in results] == [2, 3]
+    assert all(result.status.value == "PRICE_CHANGED" for result in results)
+    assert all(result.requires_review is False for result in results)
+
+
 def test_new_product():
     normalizer = ProductNormalizer()
     matcher = MatchingEngine(fuzzy_threshold=90.0)  # stricter for this test
@@ -70,6 +108,50 @@ def test_new_product():
 
     results = matcher.match_all(supplier, woobe)
     assert results[0].status.value == "NEW"
+
+
+def test_exact_sku_method_ignores_name_only_and_fuzzy_sku_matches():
+    normalizer = ProductNormalizer()
+    matcher = MatchingEngine(matching_method="EXACT_SKU")
+    supplier = normalizer.normalize_dataset([
+        _make_record("supplier", "ABC-123", "Test Boot", price=100.0)
+    ])
+    woobe = normalizer.normalize_dataset([
+        _make_record("woobe", "ABC-1234", "Test Boot", price=90.0)
+    ])
+
+    result = matcher.match_all(supplier, woobe)[0]
+    assert result.match_type == "NONE"
+    assert result.status.value == "NEW"
+
+
+def test_exact_name_method_matches_identical_name_only():
+    normalizer = ProductNormalizer()
+    matcher = MatchingEngine(matching_method="EXACT_NAME")
+    supplier = normalizer.normalize_dataset([
+        _make_record("supplier", "SUP-1", "Test Boot", price=100.0)
+    ])
+    woobe = normalizer.normalize_dataset([
+        _make_record("woobe", "WOO-1", "Test Boot", price=90.0)
+    ])
+
+    result = matcher.match_all(supplier, woobe)[0]
+    assert result.match_type == "EXACT_NAME"
+    assert result.status.value in {"PRICE_CHANGED", "UNCHANGED"}
+
+
+def test_normalized_method_finds_normalized_name_match():
+    normalizer = ProductNormalizer()
+    matcher = MatchingEngine(matching_method="NORMALIZED")
+    supplier = normalizer.normalize_dataset([
+        _make_record("supplier", "SUP-1", "Test  Boot", price=100.0)
+    ])
+    woobe = normalizer.normalize_dataset([
+        _make_record("woobe", "WOO-1", "test boot", price=90.0)
+    ])
+
+    result = matcher.match_all(supplier, woobe)[0]
+    assert result.match_type in {"EXACT_NAME", "NAME_ATTRIBUTES", "FUZZY"}
 
 
 if __name__ == "__main__":

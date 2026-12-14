@@ -1,0 +1,28 @@
+﻿# Python environments
+**/.venv/
+**/venv/
+
+# Python generated files
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node and Angular
+**/node_modules/
+**/.angular/
+**/dist/
+**/coverage/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Local application data
+product-catalog-synchronization/backend/data/pcr.db
+product-catalog-synchronization/backend/data/*.db-wal
+product-catalog-synchronization/backend/data/*.db-shm
+product-catalog-synchronization/backend/data/uploads/
+product-catalog-synchronization/backend/data/outputs/

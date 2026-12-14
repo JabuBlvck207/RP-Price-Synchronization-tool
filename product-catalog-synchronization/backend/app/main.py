@@ -6,6 +6,7 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Optional
 
@@ -21,6 +22,7 @@ from app.db.session import get_db, async_engine
 from app.db.base import Base
 from app.db.models import SyncJobRecord, JobStatusEnum, AuditLog
 from app.engines.file_processor import FileProcessor, SYSTEM_FIELDS
+from app.models.product import PriceChangeType, ProductStatus
 from app.tasks.reconciliation_tasks import run_reconciliation_task
 
 
@@ -41,8 +43,8 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=sorted(settings.cors_origins),
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -71,6 +73,10 @@ class JobSummary(BaseModel):
     supplier_name: Optional[str] = None
 
 
+class ReviewApprovalRequest(BaseModel):
+    row_indices: list[int]
+
+
 def _job_to_response(job: SyncJobRecord) -> JobResponse:
     status = job.status.value if isinstance(job.status, JobStatusEnum) else str(job.status)
     return JobResponse(
@@ -86,6 +92,130 @@ def _job_to_response(job: SyncJobRecord) -> JobResponse:
         started_at=job.started_at.isoformat() if job.started_at else None,
         completed_at=job.completed_at.isoformat() if job.completed_at else None,
     )
+
+
+def _run_saved_job(job: SyncJobRecord):
+    from app.engines.reconciler import ReconciliationEngine
+
+    mapping = job.column_mapping or {}
+    matching_config = job.matching_config or {}
+    engine = ReconciliationEngine(
+        fuzzy_threshold=settings.fuzzy_threshold,
+        auto_match_min_score=settings.auto_match_min_score,
+        matching_method=matching_config.get("matching_method", "NORMALIZED"),
+    )
+    result = engine.run(
+        supplier_file=job.supplier_file_path,
+        woobe_file=job.woobe_file_path,
+        supplier_column_mapping=mapping.get("supplier"),
+        woobe_column_mapping=mapping.get("woobe"),
+        job_id=job.job_id,
+        matching_methods=matching_config.get("matching_methods"),
+    )
+    woobe_records = FileProcessor(source="woobe").process(
+        job.woobe_file_path,
+        column_mapping=mapping.get("woobe"),
+    )
+    return engine, result, woobe_records, mapping
+
+
+def _approved_review_rows(result, approved_rows: set[int]) -> set[int]:
+    approved: set[int] = set()
+    for match in result.matches:
+        supplier = match.supplier_product
+        woobe = match.woobe_product
+        row_index = supplier.row_index
+        if (
+            row_index not in approved_rows
+            or match.status != ProductStatus.REVIEW_REQUIRED
+            or woobe is None
+            or supplier.regular_price is None
+        ):
+            continue
+
+        regular_changed = _price_changed(supplier.regular_price, woobe.regular_price)
+        sale_changed = _price_changed(supplier.sale_price, woobe.sale_price)
+        changed = regular_changed or sale_changed
+        match.approved = True
+        match.requires_review = False
+        match.price_jump_exceeded = False
+        match.status = ProductStatus.PRICE_CHANGED if changed else ProductStatus.UNCHANGED
+        if regular_changed and sale_changed:
+            match.price_change_type = PriceChangeType.BOTH_PRICES_CHANGED
+        elif regular_changed:
+            match.price_change_type = PriceChangeType.REGULAR_PRICE_CHANGED
+        elif sale_changed:
+            match.price_change_type = PriceChangeType.SALE_PRICE_CHANGED
+        else:
+            match.price_change_type = PriceChangeType.PRICE_UNCHANGED
+        approved.add(row_index)
+
+    result.review_queue = [
+        match for match in result.review_queue
+        if match.supplier_product.row_index not in approved
+    ]
+    result.not_updated = [
+        item for item in result.not_updated
+        if not (item.side == "supplier" and item.row_index in approved)
+    ]
+    result.price_changes = [
+        match for match in result.matches if match.status == ProductStatus.PRICE_CHANGED
+    ]
+    result.stats.price_changed = len(result.price_changes)
+    result.stats.regular_price_changed = sum(
+        match.price_change_type in (
+            PriceChangeType.REGULAR_PRICE_CHANGED,
+            PriceChangeType.BOTH_PRICES_CHANGED,
+        )
+        for match in result.price_changes
+    )
+    result.stats.sale_price_changed = sum(
+        match.price_change_type in (
+            PriceChangeType.SALE_PRICE_CHANGED,
+            PriceChangeType.BOTH_PRICES_CHANGED,
+        )
+        for match in result.price_changes
+    )
+    result.stats.both_prices_changed = sum(
+        match.price_change_type == PriceChangeType.BOTH_PRICES_CHANGED
+        for match in result.price_changes
+    )
+    result.stats.existing = sum(
+        match.status in (
+            ProductStatus.PRICE_CHANGED,
+            ProductStatus.UNCHANGED,
+            ProductStatus.ACTIVE,
+            ProductStatus.EXISTING,
+        )
+        for match in result.matches
+    )
+    result.stats.unchanged = sum(
+        match.status == ProductStatus.UNCHANGED for match in result.matches
+    )
+    result.stats.review_required = len(result.review_queue)
+    return approved
+
+
+def _price_changed(
+    supplier_price: Optional[float], woobe_price: Optional[float]
+) -> bool:
+    if supplier_price is None or woobe_price is None:
+        return supplier_price is not woobe_price
+    return Decimal(str(supplier_price)) != Decimal(str(woobe_price))
+
+
+def _approval_file(output_dir: Path) -> Path:
+    return output_dir / "review_approvals.json"
+
+
+def _read_approved_rows(output_dir: Path) -> set[int]:
+    path = _approval_file(output_dir)
+    if not path.exists():
+        return set()
+    try:
+        return {int(row) for row in json.loads(path.read_text(encoding="utf-8"))}
+    except (OSError, TypeError, ValueError) as exc:
+        raise HTTPException(500, f"Could not read review approvals: {exc}") from exc
 
 
 @app.get("/")
@@ -177,13 +307,7 @@ async def preview_file(
     columns = df.columns
     preview_rows = df.head(10).to_dicts()
 
-    auto_mapped = processor._auto_map_columns(df)
-    suggested: dict[str, str] = {}
-    for sys_col in auto_mapped.columns:
-        for orig in columns:
-            if orig.lower().replace(" ", "_") == sys_col or orig.lower() == sys_col:
-                suggested[orig] = sys_col
-                break
+    suggested = processor.suggest_column_mapping(columns)
 
     return {
         "filename": file.filename,
@@ -194,6 +318,7 @@ async def preview_file(
         "preview": preview_rows,
         "suggested_mapping": suggested,
         "system_fields": SYSTEM_FIELDS,
+        "warnings": processor.last_warnings,
     }
 
 
@@ -204,22 +329,57 @@ async def start_reconciliation(
     supplier_mapping: Optional[str] = Form(None),
     woobe_mapping: Optional[str] = Form(None),
     supplier_name: Optional[str] = Form(None),
+    matching_method: Optional[str] = Form("NORMALIZED"),
+    matching_methods: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_db),
 ):
     job_id = f"SYNC-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:8].upper()}"
 
-    supplier_ext = Path(supplier_file.filename or ".csv").suffix
-    woobe_ext = Path(woobe_file.filename or ".csv").suffix
-    supplier_path = settings.upload_dir / f"{job_id}_supplier{supplier_ext}"
-    woobe_path = settings.upload_dir / f"{job_id}_woobe{woobe_ext}"
+    supplier_ext = Path(supplier_file.filename or ".csv").suffix.lower()
+    woobe_ext = Path(woobe_file.filename or ".csv").suffix.lower()
+    if supplier_ext not in settings.allowed_extensions:
+        raise HTTPException(400, f"Unsupported supplier file type '{supplier_ext}'")
+    if woobe_ext not in settings.allowed_extensions:
+        raise HTTPException(400, f"Unsupported WooCommerce file type '{woobe_ext}'")
 
     supplier_content = await supplier_file.read()
     woobe_content = await woobe_file.read()
+    max_bytes = settings.max_upload_size_mb * 1024 * 1024
+    if len(supplier_content) > max_bytes:
+        raise HTTPException(400, f"Supplier file exceeds {settings.max_upload_size_mb} MB limit")
+    if len(woobe_content) > max_bytes:
+        raise HTTPException(400, f"WooCommerce file exceeds {settings.max_upload_size_mb} MB limit")
+    if not supplier_content or not woobe_content:
+        raise HTTPException(400, "Uploaded files must not be empty")
+
+    supplier_path = settings.upload_dir / f"{job_id}_supplier{supplier_ext}"
+    woobe_path = settings.upload_dir / f"{job_id}_woobe{woobe_ext}"
     supplier_path.write_bytes(supplier_content)
     woobe_path.write_bytes(woobe_content)
 
     supp_map = json.loads(supplier_mapping) if supplier_mapping else None
     woobe_map = json.loads(woobe_mapping) if woobe_mapping else None
+    selected_methods = None
+    if matching_methods:
+        try:
+            selected_methods = json.loads(matching_methods)
+        except json.JSONDecodeError as e:
+            raise HTTPException(400, "matching_methods must be a JSON array") from e
+        allowed_methods = {"EXACT_SKU", "FUZZY_SKU_AND_NAME", "FUZZY_SKU_OR_NAME"}
+        if (
+            not isinstance(selected_methods, list)
+            or not selected_methods
+            or any(not isinstance(value, str) or value not in allowed_methods for value in selected_methods)
+        ):
+            raise HTTPException(400, "Select one or more supported matching methods")
+        selected_methods = list(dict.fromkeys(selected_methods))
+        method = "NORMALIZED"
+    else:
+        method = str(matching_method or "NORMALIZED").upper()
+        if method not in {"EXACT_SKU", "EXACT_NAME", "NORMALIZED", "NORMALISED"}:
+            raise HTTPException(400, "matching_method must be EXACT_SKU, EXACT_NAME, or NORMALIZED")
+        if method == "NORMALISED":
+            method = "NORMALIZED"
 
     job = SyncJobRecord(
         job_id=job_id,
@@ -235,6 +395,8 @@ async def start_reconciliation(
         matching_config={
             "fuzzy_threshold": settings.fuzzy_threshold,
             "auto_match_min_score": settings.auto_match_min_score,
+            "matching_method": method,
+            "matching_methods": selected_methods,
         },
     )
     db.add(job)
@@ -256,6 +418,8 @@ async def start_reconciliation(
             woobe_mapping=woobe_map,
             fuzzy_threshold=settings.fuzzy_threshold,
             auto_match_min_score=settings.auto_match_min_score,
+            matching_method=method,
+            matching_methods=selected_methods,
         )
         job.celery_task_id = async_result.id
         job.message = "Queued for background processing"
@@ -276,7 +440,7 @@ async def get_job(job_id: str, db: AsyncSession = Depends(get_db)):
 
     # Dev fallback: process inline when Celery/Redis is not available
     if (
-        job.status == JobStatusEnum.PENDING.value or job.status == "PENDING"
+        job.status in (JobStatusEnum.PENDING.value, "PENDING")
         and not job.celery_task_id
         and job.supplier_file_path
         and job.woobe_file_path
@@ -303,6 +467,7 @@ async def get_job(job_id: str, db: AsyncSession = Depends(get_db)):
                 woobe_column_mapping=mapping.get("woobe"),
                 job_id=job_id,
                 output_dir=out_dir,
+                matching_methods=(job.matching_config or {}).get("matching_methods"),
             )
             if result_obj.errors:
                 job.status = JobStatusEnum.FAILED.value
@@ -336,6 +501,31 @@ async def get_job_results(job_id: str, db: AsyncSession = Depends(get_db)):
         raise HTTPException(400, f"Job is {job.status.value}, results not ready")
 
     stats = job.stats or {}
+    engine, reconciliation, _, mapping = _run_saved_job(job)
+    method = (job.matching_config or {}).get("matching_method", "NORMALIZED")
+
+    def match_sample(match):
+        supplier = match.supplier_product
+        woobe = match.woobe_product
+        return {
+            "supplier_sku": supplier.sku,
+            "supplier_title": supplier.title,
+            "woobe_sku": woobe.sku if woobe else None,
+            "woobe_title": woobe.title if woobe else None,
+            "match_type": match.match_type,
+            "confidence": match.confidence_score,
+            "status": match.status.value,
+            "matched_by": match.matched_by,
+        }
+
+    matched = [match_sample(m) for m in reconciliation.matches if m.status.value not in (
+        "NEW", "UNMATCHED", "REVIEW_REQUIRED", "DUPLICATE_SKU"
+    )]
+    unmatched = [match_sample(match) for match in reconciliation.matches if match.status == ProductStatus.UNMATCHED]
+    potential = [match_sample(match) for match in reconciliation.review_queue]
+    conflicts = [match_sample(match) for match in reconciliation.matches if match.conflict_reasons]
+    if reconciliation.errors:
+        raise HTTPException(500, "; ".join(reconciliation.errors))
     return {
         "job_id": job.job_id,
         "stats": stats,
@@ -344,8 +534,138 @@ async def get_job_results(job_id: str, db: AsyncSession = Depends(get_db)):
         "discontinued_count": stats.get("potentially_discontinued", 0),
         "review_required_count": stats.get("review_required", 0),
         "duplicates_count": stats.get("duplicate_skus", 0),
-        "matches_sample": [],
+        "matches_sample": matched,
+        "unmatched_products": unmatched,
+        "potential_matches": potential,
+        "conflicts": conflicts,
+        "matching_method": method,
+        "matching_methods": (job.matching_config or {}).get("matching_methods"),
         "output_files": job.output_files or [],
+    }
+
+
+@app.get("/jobs/{job_id}/reviews")
+async def get_job_reviews(job_id: str, db: AsyncSession = Depends(get_db)):
+    query = await db.execute(select(SyncJobRecord).where(SyncJobRecord.job_id == job_id))
+    job = query.scalar_one_or_none()
+    if not job:
+        raise HTTPException(404, "Job not found")
+    if job.status != JobStatusEnum.COMPLETED.value and job.status != "COMPLETED":
+        raise HTTPException(400, f"Job is {job.status}, reviews are not ready")
+
+    engine, reconciliation, _, _ = _run_saved_job(job)
+    if reconciliation.errors:
+        raise HTTPException(500, "; ".join(reconciliation.errors))
+
+    output_dir = settings.output_dir / job_id
+    approved_rows = _read_approved_rows(output_dir)
+    approved = _approved_review_rows(reconciliation, approved_rows)
+    reviews = []
+    for match in reconciliation.review_queue:
+        supplier = match.supplier_product
+        woobe = match.woobe_product
+        price_differs = (
+            woobe is not None
+            and supplier.regular_price is not None
+            and (
+                _price_changed(supplier.regular_price, woobe.regular_price)
+                or _price_changed(supplier.sale_price, woobe.sale_price)
+            )
+        )
+        reviews.append({
+            "supplier_row_index": supplier.row_index,
+            "supplier_sku": supplier.sku,
+            "supplier_title": supplier.title,
+            "supplier_regular_price": supplier.regular_price,
+            "woobe_sku": woobe.sku if woobe else None,
+            "woobe_title": woobe.title if woobe else None,
+            "woobe_regular_price": woobe.regular_price if woobe else None,
+            "confidence_score": match.confidence_score,
+            "reason": "; ".join(match.match_reasons or []),
+            "can_approve": price_differs,
+        })
+
+    return {
+        "job_id": job_id,
+        "reviews": reviews,
+        "approved_row_indices": sorted(approved),
+    }
+
+
+@app.post("/jobs/{job_id}/reviews/approve")
+async def approve_job_reviews(
+    job_id: str,
+    request: ReviewApprovalRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    query = await db.execute(select(SyncJobRecord).where(SyncJobRecord.job_id == job_id))
+    job = query.scalar_one_or_none()
+    if not job:
+        raise HTTPException(404, "Job not found")
+    if job.status != JobStatusEnum.COMPLETED.value and job.status != "COMPLETED":
+        raise HTTPException(400, f"Job is {job.status}, reviews cannot be approved")
+
+    engine, reconciliation, woobe_records, mapping = _run_saved_job(job)
+    if reconciliation.errors:
+        raise HTTPException(500, "; ".join(reconciliation.errors))
+
+    output_dir = settings.output_dir / job_id
+    output_dir.mkdir(parents=True, exist_ok=True)
+    approval_path = _approval_file(output_dir)
+    previous_approvals = _read_approved_rows(output_dir)
+    eligible_rows = {
+        match.supplier_product.row_index
+        for match in reconciliation.review_queue
+        if match.woobe_product is not None
+        and match.supplier_product.regular_price is not None
+        and (
+            _price_changed(
+                match.supplier_product.regular_price,
+                match.woobe_product.regular_price,
+            )
+            or _price_changed(
+                match.supplier_product.sale_price,
+                match.woobe_product.sale_price,
+            )
+        )
+    }
+    requested_rows = set(request.row_indices)
+    invalid_rows = requested_rows - eligible_rows - previous_approvals
+    if invalid_rows:
+        raise HTTPException(
+            400,
+            f"Rows are not eligible for approval: {sorted(invalid_rows)}",
+        )
+
+    approved_rows = previous_approvals | requested_rows
+    _approved_review_rows(reconciliation, approved_rows)
+    engine.output_generator.generate_all(
+        reconciliation,
+        output_dir,
+        woobe_records,
+        mapping.get("woobe"),
+    )
+    approval_path.write_text(json.dumps(sorted(approved_rows)), encoding="utf-8")
+
+    job.stats = reconciliation.stats.model_dump(mode="json")
+    job.output_files = sorted(
+        path.name for path in output_dir.glob("*")
+        if path.is_file() and path.name != approval_path.name
+    )
+    job.message = "Review approvals applied and reports regenerated"
+    db.add(AuditLog(
+        job_id=job.id,
+        action="REVIEWS_APPROVED",
+        detail=f"Approved {len(requested_rows)} review row(s)",
+        meta={"supplier_row_indices": sorted(requested_rows)},
+    ))
+    await db.commit()
+    await db.refresh(job)
+    return {
+        "job_id": job_id,
+        "approved_row_indices": sorted(approved_rows),
+        "stats": job.stats,
+        "output_files": job.output_files,
     }
 
 

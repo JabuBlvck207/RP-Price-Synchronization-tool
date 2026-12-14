@@ -1,4 +1,4 @@
-import { Component, inject, signal, OnDestroy } from '@angular/core';
+import { Component, inject, signal, OnDestroy, OnInit } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
@@ -44,12 +44,60 @@ const SYSTEM_FIELDS = [
   template: `
     <div class="wizard">
       <h1>New Synchronization</h1>
-      <p class="subtitle">Upload supplier and WooCommerce/WOOBE catalogs, map columns, and reconcile.</p>
+      <p class="subtitle">Choose how products are matched, upload catalogs, then generate a WooCommerce update file.</p>
 
       <mat-stepper [linear]="true" #stepper class="stepper">
-        <!-- Step 1: Upload -->
-        <mat-step [completed]="state.canProceedToMapping()">
-          <ng-template matStepLabel>Upload Files</ng-template>
+        <mat-step [completed]="state.canStartReconciliation()">
+          <ng-template matStepLabel>Matching Options & Files</ng-template>
+
+          <section class="matching-options">
+            <div class="section-heading">
+              <div>
+                <h2>Choose matching methods</h2>
+                <p class="hint">Select one or more methods to include in this synchronization.</p>
+              </div>
+              @if (state.matchingMethods().length === 3) {
+                <span class="complete-badge"><mat-icon>verified</mat-icon> Most comprehensive update</span>
+              }
+            </div>
+
+            <div class="method-grid">
+              <button type="button" class="method-card"
+                      [class.selected]="state.matchingMethods().includes('EXACT_SKU')"
+                      [attr.aria-pressed]="state.matchingMethods().includes('EXACT_SKU')"
+                      (click)="state.toggleMatchingMethod('EXACT_SKU')">
+                <div class="method-icon"><mat-icon>qr_code</mat-icon></div>
+                <div class="method-copy">
+                  <strong>Exact SKU</strong>
+                  <p>Include products with an exact SKU match.</p>
+                </div>
+                <span class="toggle" aria-hidden="true"><span></span></span>
+              </button>
+              <button type="button" class="method-card"
+                      [class.selected]="state.matchingMethods().includes('FUZZY_SKU_AND_NAME')"
+                      [attr.aria-pressed]="state.matchingMethods().includes('FUZZY_SKU_AND_NAME')"
+                      (click)="state.toggleMatchingMethod('FUZZY_SKU_AND_NAME')">
+                <div class="method-icon"><mat-icon>rule</mat-icon></div>
+                <div class="method-copy">
+                  <strong>Fuzzy SKU &amp;&amp; Name</strong>
+                  <p>Include matches where both SKU and product name satisfy fuzzy matching.</p>
+                </div>
+                <span class="toggle" aria-hidden="true"><span></span></span>
+              </button>
+              <button type="button" class="method-card"
+                      [class.selected]="state.matchingMethods().includes('FUZZY_SKU_OR_NAME')"
+                      [attr.aria-pressed]="state.matchingMethods().includes('FUZZY_SKU_OR_NAME')"
+                      (click)="state.toggleMatchingMethod('FUZZY_SKU_OR_NAME')">
+                <div class="method-icon"><mat-icon>manage_search</mat-icon></div>
+                <div class="method-copy">
+                  <strong>Fuzzy SKU OR Name</strong>
+                  <p>Include matches where either SKU or product name satisfies fuzzy matching.</p>
+                </div>
+                <span class="toggle" aria-hidden="true"><span></span></span>
+              </button>
+            </div>
+            <p class="selection-note">All three methods selected generates the most comprehensive WooCommerce update.</p>
+          </section>
 
           <div class="upload-grid">
             <!-- Supplier -->
@@ -79,6 +127,17 @@ const SYSTEM_FIELDS = [
                   <button mat-icon-button (click)="clearSupplier()">
                     <mat-icon>close</mat-icon>
                   </button>
+                </div>
+              }
+
+              @if (state.supplierPreview()?.warnings?.length) {
+                <div class="import-warning">
+                  <mat-icon>info</mat-icon>
+                  <div>
+                    @for (warning of state.supplierPreview()!.warnings; track warning) {
+                      <p>{{ warning }}</p>
+                    }
+                  </div>
                 </div>
               }
 
@@ -117,6 +176,17 @@ const SYSTEM_FIELDS = [
                 </div>
               }
 
+              @if (state.woobePreview()?.warnings?.length) {
+                <div class="import-warning">
+                  <mat-icon>info</mat-icon>
+                  <div>
+                    @for (warning of state.woobePreview()!.warnings; track warning) {
+                      <p>{{ warning }}</p>
+                    }
+                  </div>
+                </div>
+              }
+
               @if (uploadingWoobe()) {
                 <mat-progress-bar mode="indeterminate"></mat-progress-bar>
               }
@@ -125,14 +195,13 @@ const SYSTEM_FIELDS = [
 
           <div class="actions">
             <button mat-flat-button color="primary" matStepperNext
-                    [disabled]="!state.canProceedToMapping()">
+                    [disabled]="!state.canStartReconciliation()">
               Next: Column Mapping
               <mat-icon>arrow_forward</mat-icon>
             </button>
           </div>
         </mat-step>
 
-        <!-- Step 2: Column Mapping -->
         <mat-step>
           <ng-template matStepLabel>Column Mapping</ng-template>
 
@@ -215,18 +284,19 @@ const SYSTEM_FIELDS = [
           <div class="actions">
             <button mat-button matStepperPrevious>Back</button>
             <button mat-flat-button color="primary" (click)="startReconciliation(stepper)"
-                    [disabled]="starting()">
+                    [disabled]="starting() || !state.canStartReconciliation()">
               @if (starting()) {
                 <mat-spinner diameter="20"></mat-spinner>
               } @else {
-                Start Reconciliation
-                <mat-icon>play_arrow</mat-icon>
+                <ng-container>
+                  Generate Synchronization Output
+                  <mat-icon>file_download</mat-icon>
+                </ng-container>
               }
             </button>
           </div>
         </mat-step>
 
-        <!-- Step 3: Processing -->
         <mat-step>
           <ng-template matStepLabel>Processing</ng-template>
 
@@ -321,11 +391,120 @@ const SYSTEM_FIELDS = [
       }
       .file-info mat-icon { color: #22c55e; }
       .file-info .meta { font-size: 0.8rem; color: #64748b; }
+      .import-warning {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        margin-top: 12px;
+        padding: 10px 12px;
+        border: 1px solid #fcd9a5;
+        border-radius: 8px;
+        background: #fffbeb;
+        color: #92400e;
+        font-size: 0.8rem;
+      }
+      .import-warning mat-icon { flex: 0 0 auto; font-size: 18px; width: 18px; height: 18px; }
+      .import-warning p { margin: 0; }
       .actions {
         display: flex;
         gap: 12px;
         justify-content: flex-end;
         margin-top: 24px;
+      }
+      .matching-options {
+        padding: 22px;
+        margin-bottom: 24px;
+        border: 1px solid #e2e8f0;
+        border-radius: 14px;
+        background: #fff;
+      }
+      .section-heading {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 18px;
+      }
+      .section-heading h2 { margin: 0 0 4px; font-size: 1.15rem; }
+      .method-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 16px;
+      }
+      .method-card {
+        position: relative;
+        display: grid;
+        grid-template-columns: auto 1fr auto;
+        gap: 12px;
+        align-items: center;
+        min-height: 130px;
+        padding: 18px;
+        border: 1px solid #dbe3ec;
+        border-radius: 12px;
+        background: #fff;
+        color: #334155;
+        text-align: left;
+        cursor: pointer;
+        font: inherit;
+      }
+      .method-card:hover { border-color: #94a3b8; }
+      .method-card.selected {
+        border-color: #2563eb;
+        background: #f5f9ff;
+        box-shadow: 0 0 0 2px rgba(37, 99, 235, .10);
+      }
+      .method-card strong { color: #0f172a; font-size: 1rem; }
+      .method-card p { margin: 8px 0 0; color: #64748b; line-height: 1.5; }
+      .method-copy { padding-right: 4px; }
+      .method-icon {
+        display: grid;
+        place-items: center;
+        width: 40px;
+        height: 40px;
+        border-radius: 10px;
+        background: #eff6ff;
+        color: #2563eb;
+      }
+      .toggle {
+        width: 42px;
+        height: 24px;
+        padding: 3px;
+        border-radius: 20px;
+        background: #cbd5e1;
+        transition: background .18s ease;
+      }
+      .toggle span {
+        display: block;
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        background: #fff;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, .22);
+        transition: transform .18s ease;
+      }
+      .method-card.selected .toggle { background: #2563eb; }
+      .method-card.selected .toggle span { transform: translateX(18px); }
+      .complete-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 6px 10px;
+        border-radius: 999px;
+        background: #ecfdf5;
+        color: #047857;
+        font-size: .78rem;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      .complete-badge mat-icon { width: 17px; height: 17px; font-size: 17px; }
+      .selection-note { margin: 14px 0 0; color: #475569; font-size: .85rem; }
+      @media (max-width: 900px) {
+        .method-grid { grid-template-columns: 1fr; }
+        .method-card { min-height: 100px; }
+      }
+      @media (max-width: 600px) {
+        .matching-options { padding: 16px; }
+        .section-heading { flex-direction: column; }
       }
       .mapping-section h3 { margin: 0 0 4px; }
       .mapping-table {
@@ -396,7 +575,7 @@ const SYSTEM_FIELDS = [
     `,
   ],
 })
-export class SyncWizardComponent implements OnDestroy {
+export class SyncWizardComponent implements OnInit, OnDestroy {
   state = inject(ReconciliationStateService);
   private api = inject(ApiService);
   private router = inject(Router);
@@ -408,6 +587,10 @@ export class SyncWizardComponent implements OnDestroy {
   starting = signal(false);
 
   private pollSub?: Subscription;
+
+  ngOnInit() {
+    this.state.reset();
+  }
 
   ngOnDestroy() {
     this.pollSub?.unsubscribe();
@@ -457,15 +640,13 @@ export class SyncWizardComponent implements OnDestroy {
 
   updateSupplierMapping(col: string, value: string) {
     const mapping = { ...this.state.supplierMapping() };
-    if (value) mapping[col] = value;
-    else delete mapping[col];
+    mapping[col] = value;
     this.state.setSupplierMapping(mapping);
   }
 
   updateWoobeMapping(col: string, value: string) {
     const mapping = { ...this.state.woobeMapping() };
-    if (value) mapping[col] = value;
-    else delete mapping[col];
+    mapping[col] = value;
     this.state.setWoobeMapping(mapping);
   }
 
@@ -480,7 +661,8 @@ export class SyncWizardComponent implements OnDestroy {
         supplier,
         woobe,
         this.state.supplierMapping(),
-        this.state.woobeMapping()
+        this.state.woobeMapping(),
+        this.state.matchingMethods()
       )
       .subscribe({
         next: (job) => {

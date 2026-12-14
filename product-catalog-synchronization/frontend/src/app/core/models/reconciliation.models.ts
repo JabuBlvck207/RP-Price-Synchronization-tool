@@ -11,6 +11,7 @@ export interface FilePreview {
   preview: Record<string, any>[];
   suggested_mapping: Record<string, string>;
   system_fields: string[];
+  warnings?: string[];
 }
 
 export interface JobResponse {
@@ -37,6 +38,11 @@ export interface ReconciliationStats {
   potentially_discontinued: number;
   potentially_discontinued_variations: number;
   unmatched: number;
+  exact_sku_matches?: number;
+  fuzzy_sku_and_name_matches?: number;
+  fuzzy_sku_or_name_matches?: number;
+  conflicting_matches?: number;
+  products_in_output?: number;
   duplicate_skus: number;
   review_required: number;
   processing_time_seconds: number;
@@ -53,12 +59,46 @@ export interface JobResults {
   review_required_count: number;
   duplicates_count: number;
   matches_sample: MatchSample[];
+  unmatched_products?: MatchSample[];
+  potential_matches?: MatchSample[];
+  conflicts?: MatchSample[];
+  matching_method?: string;
+  matching_methods?: string[];
+}
+
+export interface ReviewItem {
+  supplier_row_index: number;
+  supplier_sku: string | null;
+  supplier_title: string | null;
+  supplier_regular_price: number | null;
+  woobe_sku: string | null;
+  woobe_title: string | null;
+  woobe_regular_price: number | null;
+  confidence_score: number;
+  reason: string;
+  can_approve: boolean;
+}
+
+export interface ReviewQueueResponse {
+  job_id: string;
+  reviews: ReviewItem[];
+  approved_row_indices: number[];
+}
+
+export interface ReviewApprovalResponse {
+  job_id: string;
+  approved_row_indices: number[];
+  stats: ReconciliationStats;
+  output_files: string[];
 }
 
 export interface MatchSample {
   supplier_sku: string | null;
   supplier_title: string | null;
+  woobe_sku?: string | null;
+  woobe_title?: string | null;
   match_type: string;
+  matched_by?: string;
   confidence: number;
   status: string;
 }

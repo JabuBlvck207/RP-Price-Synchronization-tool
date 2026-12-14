@@ -5,7 +5,7 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: pcr
-      POSTGRES_PASSWORD: pcr
+      POSTGRES_PASSWORD: ${PCR_POSTGRES_PASSWORD:?PCR_POSTGRES_PASSWORD must be set}
       POSTGRES_DB: pcr
     ports:
       - "5432:5432"
@@ -34,12 +34,12 @@ services:
     ports:
       - "8000:8000"
     environment:
-      PCR_DATABASE_URL: postgresql+asyncpg://pcr:pcr@db:5432/pcr
-      PCR_DATABASE_URL_SYNC: postgresql://pcr:pcr@db:5432/pcr
+      PCR_DATABASE_URL: postgresql+asyncpg://pcr:${PCR_POSTGRES_PASSWORD}@db:5432/pcr
+      PCR_DATABASE_URL_SYNC: postgresql://pcr:${PCR_POSTGRES_PASSWORD}@db:5432/pcr
       PCR_REDIS_URL: redis://redis:6379/0
       PCR_CELERY_BROKER_URL: redis://redis:6379/0
       PCR_CELERY_RESULT_BACKEND: redis://redis:6379/1
-      PCR_DEBUG: "true"
+      PCR_DEBUG: "false"
     volumes:
       - ../backend:/app
       - ../data:/app/data

@@ -160,11 +160,13 @@ OutputGenerator → CSV reports
 | 6        | Human review                    | Manual       |
 | 7        | Unmatched → NEW                 | N/A          |
 
+Unique exact SKU matches automatically synchronize supplier regular and sale prices, including large price changes. Duplicate SKU matches remain excluded from automatic updates.
+
 ## Output Files
 
 | File                          | Description                                      |
 |-------------------------------|--------------------------------------------------|
-| `woocommerce_updated.csv`     | Matched products with supplier prices applied    |
+| `woocommerce_updated.csv`     | Original WOOBE catalog with matched supplier prices applied; blank supplier sale prices clear existing sales |
 | `new_products.csv`            | Products only in supplier catalog                |
 | `price_changes.csv`           | Products whose prices changed                    |
 | `potentially_discontinued.csv`| Products only in WOOBE catalog                   |

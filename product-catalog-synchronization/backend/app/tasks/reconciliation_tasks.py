@@ -58,6 +58,8 @@ def run_reconciliation_task(
     woobe_mapping: Optional[dict[str, str]] = None,
     fuzzy_threshold: float = 85.0,
     auto_match_min_score: float = 85.0,
+    matching_method: str = "NORMALIZED",
+    matching_methods: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     Background reconciliation task.
@@ -95,6 +97,7 @@ def run_reconciliation_task(
         engine = ReconciliationEngine(
             fuzzy_threshold=fuzzy_threshold,
             auto_match_min_score=auto_match_min_score,
+            matching_method=matching_method,
         )
 
         out_dir = settings.output_dir / job_id
@@ -116,6 +119,7 @@ def run_reconciliation_task(
             woobe_column_mapping=woobe_mapping,
             job_id=job_id,
             output_dir=out_dir,
+            matching_methods=matching_methods,
         )
 
         if result.errors:

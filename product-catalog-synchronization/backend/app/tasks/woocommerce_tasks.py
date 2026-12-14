@@ -64,9 +64,11 @@ def sync_to_woocommerce_task(
 
         # Re-run engine to get structured matches (outputs are on disk; we need objects)
         self.update_state(state="PROGRESS", meta={"message": "Re-running reconciliation for sync"})
+        matching_config = job.matching_config or {}
         engine = ReconciliationEngine(
             fuzzy_threshold=settings.fuzzy_threshold,
             auto_match_min_score=settings.auto_match_min_score,
+            matching_method=matching_config.get("matching_method", "NORMALIZED"),
         )
         mapping = job.column_mapping or {}
         result = engine.run(

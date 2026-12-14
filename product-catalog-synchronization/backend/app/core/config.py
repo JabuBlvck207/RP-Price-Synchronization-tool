@@ -9,7 +9,7 @@ class Settings(BaseSettings):
 
     app_name: str = "Product Catalog Reconciliation Platform"
     app_version: str = "2.1.0"
-    debug: bool = True
+    debug: bool = False
 
     # Paths
     base_dir: Path = Path(__file__).resolve().parents[2]
@@ -35,7 +35,8 @@ class Settings(BaseSettings):
     allowed_extensions: set[str] = {".csv", ".xlsx", ".xls", ".pdf"}
 
     # Security
-    secret_key: str = "change-me-in-production-use-openssl-rand-hex-32"
+    secret_key: str = ""
+    cors_origins: set[str] = {"http://localhost:4200", "http://127.0.0.1:4200"}
     access_token_expire_minutes: int = 60 * 24
 
 

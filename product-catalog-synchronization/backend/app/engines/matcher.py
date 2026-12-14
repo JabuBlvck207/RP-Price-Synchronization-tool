@@ -1,23 +1,30 @@
-
 """Product Matching Engine.
 
-Implements the matching cascade and scoring rules in Specification v1.6.
+Implements the matching cascade and the scoring rules in Specification v1.6,
+Sections 5.5 and 5.6:
 
-Matching priority:
-    1. Duplicate SKU detection
-    2. Exact SKU
-    3. Normalised SKU
-    4. Exact product name
-    5. Product identity (name + attributes)
-    6. Conservative fuzzy product-name matching
+  SKU score  = (SKU && SKU) || (SKU || SKU)      -> 0 to 99
+  Name score = (NAME && NAME) || (NAME || NAME)  -> 0 to 99
+  Final confidence = average of the two, rounded to a whole number.
 
-Automatic matching is permitted only when:
-    - Final confidence is High or Very High.
-    - No important attribute conflict exists.
-    - The match is not ambiguous.
-    - The SKU is available on both sides.
+The final confidence selects the threshold:
+  Very high 95-99 | High 85-94 | Medium 70-84 | Low 50-69 | Very low 0-49
 
-Medium and Low confidence matches require review.
+Match labels (client feedback, applied to the numbers above):
+  Exact match achieved    identical SKU (trusted, see trust_exact_sku)
+  Strong match achieved   fuzzy SKU match AND fuzzy name match are both true
+  Possible match achieved fuzzy SKU match OR fuzzy name match is true
+  No match found          neither is true
+"Fuzzy true" means the score reaches the Medium boundary (70) or more.
+
+A record is matched automatically only when its final confidence is High or
+Very high and no important attribute conflict exists. A Possible match is never
+lower than Low, so it reaches a reviewer instead of being lost as unmatched.
+Matching on the title alone can never be automatic: without a SKU link the
+final confidence stays below the automatic band.
+
+All score values below are PROPOSED starting values (Spec 13.3). They are
+constants at the top of this file so they can be tuned on real data (T-411).
 """
 
 from __future__ import annotations
@@ -36,574 +43,262 @@ from app.models.product import (
     PriceChangeType,
 )
 
+# ---- SKU score values (Spec 5.5.1 Rule 1) -------------------------------
+SKU_AND = 99.0            # identical SKUs
+SKU_OR_STRIPPED = 90.0    # equal after stripping a prefix, suffix, space or hyphen
+SKU_OR_OTHER = 78.0       # stripping alone is not enough (for example a size code)
+SKU_CONFLICT = 60.0       # same stem, different codes (ABC-123-10 against ABC-123-12)
+SKU_FUZZY = 70.0          # one or two characters differ (never automatic on its own)
+SKU_FUZZY_MIN_RATIO = 90  # alphanumeric similarity needed for the line above
+SKU_PARTIAL_MAX = 49.0    # nothing in common stays Very low
 
-# ------------------------------------------------------------
-# Scoring configuration
-# ------------------------------------------------------------
+# ---- Name score values (Spec 5.5.1 Rule 2) ------------------------------
+NAME_AND = 97.0           # identical after normalization
+NAME_REORDERED = 95.0     # same words in a different order
+NAME_OR_WORDING = 90.0    # one name has extra non-descriptive wording only
+NAME_OR_FEATURE = 78.0    # one name has an additional feature (capped at Medium)
+NAME_FUZZY_MAX = 84.0     # neither condition: never above Medium
+NAME_CONFLICT_CAP = 72.0  # important attribute conflict (size 10 against 12)
 
-SKU_AND = 99.0
-SKU_OR_STRIPPED = 90.0
-SKU_OR_OTHER = 78.0
-SKU_CONFLICT = 60.0
-SKU_PARTIAL_MAX = 49.0
+# Words that add no product meaning (configurable, proposed addition)
+NON_DESCRIPTIVE_WORDS = frozenset(
+    {"new", "style", "promo", "promotion", "sale", "special", "offer",
+     "edition", "updated", "latest", "genuine", "original"}
+)
 
-NAME_AND = 97.0
-NAME_REORDERED = 95.0
-NAME_OR_WORDING = 90.0
-NAME_OR_FEATURE = 78.0
-NAME_FUZZY_MAX = 84.0
-NAME_CONFLICT_CAP = 72.0
+DEFAULT_THRESHOLDS = {"very_high": 95.0, "high": 85.0, "medium": 70.0, "low": 50.0}
 
-NON_DESCRIPTIVE_WORDS = frozenset({
-    "new", "style", "promo", "promotion", "sale",
-    "special", "offer", "edition", "updated",
-    "latest", "genuine", "original",
-})
+_MIN_STRIP_LEN = 4  # shorter SKUs are never matched by stripping
+_TOP_CANDIDATES = 5  # title candidates scored together with their SKU
 
-DEFAULT_THRESHOLDS = {
-    "very_high": 95.0,
-    "high": 85.0,
-    "medium": 70.0,
-    "low": 50.0,
-}
+LABEL_EXACT = "Exact match achieved"
+LABEL_STRONG = "Strong match achieved"
+LABEL_POSSIBLE = "Possible match achieved"
+LABEL_NONE = "No match found"
 
-_MIN_STRIP_LEN = 4
-
-# Fuzzy matching safeguards
-FUZZY_MIN_SCORE = 85
-FUZZY_AMBIGUITY_GAP = 5
-
-
-# ------------------------------------------------------------
-# Normalisation helpers
-# ------------------------------------------------------------
 
 def _alnum(value: Optional[str]) -> str:
     return re.sub(r"[^a-z0-9]", "", (value or "").lower())
 
 
-def _round_half_up(value: float) -> int:
-    return int(value + 0.5)
+def _round_half_up(x: float) -> int:
+    return int(x + 0.5)
 
 
-def _normalise_text(value: Optional[str]) -> str:
-    if not value:
-        return ""
-
-    value = str(value).lower().strip()
-    value = re.sub(r"[^a-z0-9]+", " ", value)
-
-    return " ".join(value.split())
-
-
-# ------------------------------------------------------------
-# SKU scoring
-# ------------------------------------------------------------
-
-def score_sku(
-    supplier_sku: Optional[str],
-    woobe_sku: Optional[str],
-) -> tuple[Optional[float], str, str]:
-
-    a = _alnum(supplier_sku)
-    b = _alnum(woobe_sku)
-
+def score_sku(supplier_sku: Optional[str], woobe_sku: Optional[str]) -> tuple[Optional[float], str, str]:
+    """Return (score, condition, note). condition is AND, OR, FUZZY, NONE or MISSING."""
+    a, b = _alnum(supplier_sku), _alnum(woobe_sku)
     if not a or not b:
         return None, "MISSING", "SKU missing on one side"
-
-    if str(supplier_sku).strip().upper() == str(woobe_sku).strip().upper():
+    if supplier_sku == woobe_sku:
         return SKU_AND, "AND", "SKUs identical"
-
     if a == b:
-        return (
-            SKU_OR_STRIPPED,
-            "OR",
-            "SKUs equal after removing spaces or hyphens",
-        )
+        return SKU_OR_STRIPPED, "OR", "SKUs equal after removing spaces or hyphens"
 
-    shorter, longer = sorted((a, b), key=len)
-
-    if (
-        len(shorter) >= _MIN_STRIP_LEN
-        and (longer.startswith(shorter) or longer.endswith(shorter))
-    ):
-        extra = (
-            longer[:len(longer) - len(shorter)]
-            if longer.endswith(shorter)
-            else longer[len(shorter):]
-        )
-
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    if len(shorter) >= _MIN_STRIP_LEN and (longer.startswith(shorter) or longer.endswith(shorter)):
+        extra = longer[: len(longer) - len(shorter)] if longer.endswith(shorter) else longer[len(shorter):]
         if extra.isalpha() and len(extra) >= 2:
-            return (
-                SKU_OR_STRIPPED,
-                "OR",
-                f"Prefix or suffix '{extra}' removed",
-            )
-
-        return (
-            SKU_OR_OTHER,
-            "OR",
-            f"Extra characters '{extra}' may be a size or variant code",
-        )
+            return SKU_OR_STRIPPED, "OR", f"Prefix or suffix '{extra}' removed"
+        return SKU_OR_OTHER, "OR", f"Extra characters '{extra}' may be a size or variant code"
 
     stem = len(os.path.commonprefix([a, b]))
-
     if stem >= max(_MIN_STRIP_LEN, int(0.6 * len(shorter))):
         return SKU_CONFLICT, "NONE", "Same stem but different codes"
 
     ratio = fuzz.ratio(a, b)
-
-    return (
-        min(SKU_PARTIAL_MAX, ratio * 0.5),
-        "NONE",
-        "Little in common",
-    )
+    if ratio >= SKU_FUZZY_MIN_RATIO and len(shorter) >= _MIN_STRIP_LEN:
+        return SKU_FUZZY, "FUZZY", f"Similar SKU ({ratio:.0f} percent alike)"
+    return min(SKU_PARTIAL_MAX, ratio * 0.5), "NONE", "Little in common"
 
 
-# ------------------------------------------------------------
-# Product name scoring
-# ------------------------------------------------------------
-
-def score_name(
-    supplier_name: str,
-    woobe_name: str,
-    attribute_conflict: bool,
-) -> tuple[float, str, str]:
-
-    supplier_name = _normalise_text(supplier_name)
-    woobe_name = _normalise_text(woobe_name)
-
-    ta = supplier_name.split()
-    tb = woobe_name.split()
-
+def score_name(supplier_name: str, woobe_name: str, attribute_conflict: bool) -> tuple[float, str, str]:
+    """Return (score, condition, note) for two normalized product names."""
+    ta, tb = (supplier_name or "").split(), (woobe_name or "").split()
     if not ta or not tb:
         return 0.0, "NONE", "Name missing"
 
     if supplier_name == woobe_name:
-        score, condition, note = (
-            NAME_AND,
-            "AND",
-            "Names identical",
-        )
-
+        score, cond, note = NAME_AND, "AND", "Names identical"
     elif sorted(ta) == sorted(tb):
-        score, condition, note = (
-            NAME_REORDERED,
-            "AND",
-            "Same words in a different order",
-        )
-
+        score, cond, note = NAME_REORDERED, "AND", "Same words in a different order"
     else:
         sa, sb = set(ta), set(tb)
-
         if sa < sb or sb < sa:
-            extra = sb - sa if sa < sb else sa - sb
-
-            where = (
-                "our site"
-                if sa < sb
-                else "the supplier catalogue"
-            )
-
+            extra = (sb - sa) if sa < sb else (sa - sb)
+            where = "our site" if sa < sb else "the supplier catalogue"
             if extra <= NON_DESCRIPTIVE_WORDS:
-                score = NAME_OR_WORDING
-                condition = "OR"
-                note = (
-                    f"Additional wording only on {where}: "
-                    f"{' '.join(sorted(extra))}"
-                )
+                score, cond = NAME_OR_WORDING, "OR"
+                note = f"Additional wording only on {where}: {' '.join(sorted(extra))}"
             else:
-                score = NAME_OR_FEATURE
-                condition = "OR"
-                note = (
-                    f"Additional feature on {where}: "
-                    f"{' '.join(sorted(extra))}"
-                )
-
+                score, cond = NAME_OR_FEATURE, "OR"
+                note = f"Additional feature on {where}: {' '.join(sorted(extra))}"
         else:
-            ratio = fuzz.token_sort_ratio(
-                supplier_name,
-                woobe_name,
-            )
-
-            score = min(
-                NAME_FUZZY_MAX,
-                max(
-                    0.0,
-                    (ratio - 30.0) / 70.0 * NAME_FUZZY_MAX,
-                ),
-            )
-
-            condition = "NONE"
-            note = f"Word similarity {ratio:.0f}"
-
+            ratio = fuzz.token_sort_ratio(supplier_name, woobe_name)
+            score = min(NAME_FUZZY_MAX, max(0.0, (ratio - 30.0) / 70.0 * NAME_FUZZY_MAX))
+            cond, note = "NONE", f"Word similarity {ratio:.0f}"
     if attribute_conflict:
         score = min(score, NAME_CONFLICT_CAP)
+    return score, cond, note
 
-    return score, condition, note
-
-
-# ------------------------------------------------------------
-# Matching engine
-# ------------------------------------------------------------
 
 class MatchingEngine:
-    """Matches supplier products against the WOOBE catalogue."""
+    """Matches supplier products against the WOOBE catalog."""
 
     def __init__(
         self,
         thresholds: Optional[dict[str, float]] = None,
         price_jump_percent: Optional[float] = 30.0,
+        trust_exact_sku: bool = True,
+        matching_method: str = "NORMALIZED",
+        # legacy arguments, still accepted
         fuzzy_threshold: Optional[float] = None,
         auto_match_min_score: Optional[float] = None,
         review_min_score: Optional[float] = None,
     ):
-
-        self.thresholds = {
-            **DEFAULT_THRESHOLDS,
-            **(thresholds or {}),
-        }
-
+        t = dict(thresholds or DEFAULT_THRESHOLDS)
         if auto_match_min_score is not None and thresholds is None:
-            self.thresholds["high"] = auto_match_min_score
-
+            t["high"] = auto_match_min_score
         if review_min_score is not None and thresholds is None:
-            self.thresholds["low"] = review_min_score
-
+            t["low"] = review_min_score
+        self.thresholds = t
         self.price_jump_percent = price_jump_percent
+        # Client feedback: exact SKU matching is reliable. True = an identical SKU is matched
+        # automatically as "Exact match achieved" even when the titles are worded differently
+        # (an attribute conflict still sends it to review).
+        # False = the title must also agree (final confidence = average of both scores).
+        self.trust_exact_sku = trust_exact_sku
+        method = str(matching_method or "NORMALIZED").upper()
+        aliases = {"EXACT_SKU": "EXACT_SKU", "SKU": "EXACT_SKU",
+                   "EXACT_NAME": "EXACT_NAME", "NAME": "EXACT_NAME",
+                   "NORMALIZED": "NORMALIZED", "NORMALISED": "NORMALIZED",
+                   "FUZZY": "NORMALIZED"}
+        self.matching_method = aliases.get(method, "NORMALIZED")
 
-        self.fuzzy_threshold = (
-            FUZZY_MIN_SCORE
-            if fuzzy_threshold is None
-            else fuzzy_threshold
-        )
+        self._sku_index: dict[str, list[NormalizedProduct]] = {}
+        self._alnum_index: dict[str, list[NormalizedProduct]] = {}
+        self._head_index: dict[str, list[NormalizedProduct]] = {}
+        self._tail_index: dict[str, list[NormalizedProduct]] = {}
+        self._name_index: dict[str, list[NormalizedProduct]] = {}
+        self._identity_index: dict[str, list[NormalizedProduct]] = {}
+        self._titles: list[str] = []
+        self._title_products: list[NormalizedProduct] = []
+        self._all_woobe: list[NormalizedProduct] = []
 
-        self._sku_index = {}
-        self._alnum_index = {}
-        self._head_index = {}
-        self._tail_index = {}
-        self._name_index = {}
-        self._identity_index = {}
+    # ------------------------------------------------------------ indexes
+    def build_indexes(self, woobe_products: list[NormalizedProduct]) -> None:
+        """Build lookup indexes from the WOOBE catalog."""
+        self._all_woobe = woobe_products
+        for idx in (self._sku_index, self._alnum_index, self._head_index,
+                    self._tail_index, self._name_index, self._identity_index):
+            idx.clear()
+        self._titles, self._title_products = [], []
 
-        self._titles = []
-        self._title_products = []
-        self._all_woobe = []
+        for p in woobe_products:
+            if p.sku_normalized:
+                self._sku_index.setdefault(p.sku_normalized, []).append(p)
+                a = _alnum(p.sku_normalized)
+                if a:
+                    self._alnum_index.setdefault(a, []).append(p)
+                if len(a) >= _MIN_STRIP_LEN:
+                    self._head_index.setdefault(a[:_MIN_STRIP_LEN], []).append(p)
+                    self._tail_index.setdefault(a[-_MIN_STRIP_LEN:], []).append(p)
+            if p.title_normalized:
+                self._name_index.setdefault(p.title_normalized, []).append(p)
+                self._titles.append(p.title_normalized)
+                self._title_products.append(p)
+            if p.identity_key:
+                self._identity_index.setdefault(p.identity_key, []).append(p)
 
-    # --------------------------------------------------------
-    # Index construction
-    # --------------------------------------------------------
-
-    def build_indexes(
-        self,
-        woobe_products: list[NormalizedProduct],
-    ) -> None:
-
-        self._all_woobe = list(woobe_products or [])
-
-        indexes = (
-            self._sku_index,
-            self._alnum_index,
-            self._head_index,
-            self._tail_index,
-            self._name_index,
-            self._identity_index,
-        )
-
-        for index in indexes:
-            index.clear()
-
-        self._titles = []
-        self._title_products = []
-
-        for product in self._all_woobe:
-
-            if product.sku_normalized:
-                self._sku_index.setdefault(
-                    product.sku_normalized, []
-                ).append(product)
-
-                sku = _alnum(product.sku_normalized)
-
-                if sku:
-                    self._alnum_index.setdefault(
-                        sku, []
-                    ).append(product)
-
-                if len(sku) >= _MIN_STRIP_LEN:
-                    self._head_index.setdefault(
-                        sku[:_MIN_STRIP_LEN], []
-                    ).append(product)
-
-                    self._tail_index.setdefault(
-                        sku[-_MIN_STRIP_LEN:], []
-                    ).append(product)
-
-            if product.title_normalized:
-                self._name_index.setdefault(
-                    product.title_normalized, []
-                ).append(product)
-
-                self._titles.append(product.title_normalized)
-                self._title_products.append(product)
-
-            if product.identity_key:
-                self._identity_index.setdefault(
-                    product.identity_key, []
-                ).append(product)
-
-    # --------------------------------------------------------
-    # SKU candidate discovery
-    # --------------------------------------------------------
-
-    def _sku_candidates(
-        self,
-        supplier: NormalizedProduct,
-    ) -> tuple[list[NormalizedProduct], str]:
-
+    def _sku_candidates(self, supplier: NormalizedProduct) -> tuple[list[NormalizedProduct], str]:
+        """Find WOOBE products linked by SKU: exact first, then stripped."""
         if not supplier.sku_normalized:
             return [], ""
-
-        exact = self._sku_index.get(
-            supplier.sku_normalized, []
-        )
-
+        exact = self._sku_index.get(supplier.sku_normalized, [])
         if exact:
             return exact, "EXACT_SKU"
-
-        sku = _alnum(supplier.sku_normalized)
-
-        if not sku:
+        a = _alnum(supplier.sku_normalized)
+        if not a:
             return [], ""
-
-        same = self._alnum_index.get(sku, [])
-
+        same = self._alnum_index.get(a, [])
         if same:
             return same, "STRIPPED_SKU"
-
-        if len(sku) >= _MIN_STRIP_LEN:
-
-            pool = {
-                id(product): product
-                for product in self._head_index.get(
-                    sku[:_MIN_STRIP_LEN], []
-                )
-            }
-
-            pool.update({
-                id(product): product
-                for product in self._tail_index.get(
-                    sku[-_MIN_STRIP_LEN:], []
-                )
-            })
-
+        if len(a) >= _MIN_STRIP_LEN:
+            pool = {id(p): p for p in self._head_index.get(a[:_MIN_STRIP_LEN], [])}
+            pool.update({id(p): p for p in self._tail_index.get(a[-_MIN_STRIP_LEN:], [])})
             found = []
-
-            for product in pool.values():
-
-                other = _alnum(product.sku_normalized)
-
-                shorter, longer = sorted(
-                    (sku, other),
-                    key=len,
-                )
-
-                if (
-                    len(shorter) >= _MIN_STRIP_LEN
-                    and (
-                        longer.startswith(shorter)
-                        or longer.endswith(shorter)
-                    )
-                ):
-                    found.append(product)
-
+            for p in pool.values():
+                b = _alnum(p.sku_normalized)
+                shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+                if len(shorter) >= _MIN_STRIP_LEN and (longer.startswith(shorter) or longer.endswith(shorter)):
+                    found.append(p)
             if found:
                 return found, "STRIPPED_SKU"
-
         return [], ""
 
-    # --------------------------------------------------------
-    # Confidence classification
-    # --------------------------------------------------------
-
-    def _score_to_class(
-        self,
-        score: float,
-    ) -> MatchConfidence:
-
-        thresholds = self.thresholds
-
-        if score >= thresholds["very_high"]:
+    # ------------------------------------------------------------ helpers
+    def _score_to_class(self, score: float) -> MatchConfidence:
+        t = self.thresholds
+        if score >= t["very_high"]:
             return MatchConfidence.VERY_HIGH
-
-        if score >= thresholds["high"]:
+        if score >= t["high"]:
             return MatchConfidence.HIGH
-
-        if score >= thresholds["medium"]:
+        if score >= t["medium"]:
             return MatchConfidence.MEDIUM
-
-        if score >= thresholds["low"]:
+        if score >= t["low"]:
             return MatchConfidence.LOW
-
         return MatchConfidence.VERY_LOW
 
-    # --------------------------------------------------------
-    # Price comparison
-    # --------------------------------------------------------
-
-    def _compare_prices(
-        self,
-        supplier: NormalizedProduct,
-        woobe: NormalizedProduct,
-    ) -> PriceChangeType:
-
+    def _compare_prices(self, supplier: NormalizedProduct, woobe: NormalizedProduct) -> PriceChangeType:
         reg_changed = (
             supplier.regular_price is not None
             and woobe.regular_price is not None
-            and abs(
-                supplier.regular_price - woobe.regular_price
-            ) > 1e-6
+            and abs(supplier.regular_price - woobe.regular_price) > 1e-6
         )
-
         sale_changed = (
-            supplier.sale_price is not None
-            and woobe.sale_price is not None
-            and abs(
-                supplier.sale_price - woobe.sale_price
-            ) > 1e-6
+            (supplier.sale_price is None) != (woobe.sale_price is None)
+            or (
+                supplier.sale_price is not None
+                and woobe.sale_price is not None
+                and abs(supplier.sale_price - woobe.sale_price) > 1e-6
+            )
         )
-
-        if (
-            supplier.regular_price is not None
-            and woobe.regular_price is None
-        ):
+        if supplier.regular_price is not None and woobe.regular_price is None:
             reg_changed = True
-
-        if (
-            supplier.sale_price is not None
-            and woobe.sale_price is None
-        ):
-            sale_changed = True
 
         if reg_changed and sale_changed:
             return PriceChangeType.BOTH_PRICES_CHANGED
-
         if reg_changed:
             return PriceChangeType.REGULAR_PRICE_CHANGED
-
         if sale_changed:
             return PriceChangeType.SALE_PRICE_CHANGED
-
-        if (
-            supplier.regular_price is None
-            and supplier.sale_price is None
-        ):
+        if supplier.regular_price is None and supplier.sale_price is None:
             return PriceChangeType.NO_PRICE_DATA
-
         return PriceChangeType.PRICE_UNCHANGED
 
-    def _price_jump_exceeded(
-        self,
-        supplier: NormalizedProduct,
-        woobe: NormalizedProduct,
-    ) -> bool:
-
+    def _price_jump_exceeded(self, supplier: NormalizedProduct, woobe: NormalizedProduct) -> bool:
         if not self.price_jump_percent:
             return False
-
-        new = supplier.regular_price
-        old = woobe.regular_price
-
+        new, old = supplier.regular_price, woobe.regular_price
         if new is None or old is None or float(old) <= 0:
             return False
+        return abs(float(new) - float(old)) / float(old) * 100.0 > self.price_jump_percent
 
-        return (
-            abs(float(new) - float(old))
-            / float(old)
-            * 100.0
-        ) > self.price_jump_percent
-
-    # --------------------------------------------------------
-    # Attribute validation
-    # --------------------------------------------------------
-
-    def _attributes_conflict(
-        self,
-        supplier: NormalizedProduct,
-        woobe: NormalizedProduct,
-    ) -> list[str]:
-
-        conflicts = []
-
+    def _attributes_conflict(self, supplier: NormalizedProduct, woobe: NormalizedProduct) -> list[str]:
+        """Return the list of important attribute conflicts (block automatic acceptance)."""
+        conflicts: list[str] = []
         pairs = (
-            (
-                "Size",
-                supplier.size_normalized,
-                woobe.size_normalized,
-                supplier.size,
-                woobe.size,
-            ),
-            (
-                "Colour",
-                supplier.colour_normalized,
-                woobe.colour_normalized,
-                supplier.colour,
-                woobe.colour,
-            ),
-            (
-                "Brand",
-                supplier.brand_normalized,
-                woobe.brand_normalized,
-                supplier.brand,
-                woobe.brand,
-            ),
-            (
-                "Model",
-                _alnum(supplier.model),
-                _alnum(woobe.model),
-                supplier.model,
-                woobe.model,
-            ),
+            ("Size", supplier.size_normalized, woobe.size_normalized, supplier.size, woobe.size),
+            ("Colour", supplier.colour_normalized, woobe.colour_normalized, supplier.colour, woobe.colour),
+            ("Brand", supplier.brand_normalized, woobe.brand_normalized, supplier.brand, woobe.brand),
+            ("Model", _alnum(supplier.model), _alnum(woobe.model), supplier.model, woobe.model),
         )
-
         for label, a, b, raw_a, raw_b in pairs:
-
             if a and b and a != b:
-                conflicts.append(
-                    f"{label} conflict: "
-                    f"supplier='{raw_a}' vs woobe='{raw_b}'"
-                )
-
+                conflicts.append(f"{label} conflict: supplier='{raw_a}' vs woobe='{raw_b}'")
         return conflicts
 
-    # --------------------------------------------------------
-    # Ambiguous match result
-    # --------------------------------------------------------
-
-    def _ambiguous_result(
-        self,
-        supplier: NormalizedProduct,
-        candidates: list[NormalizedProduct],
-        match_type: str,
-        reason: str,
-    ) -> MatchResult:
-
-        return MatchResult(
-            supplier_product=supplier,
-            match_type=match_type,
-            confidence_score=60.0,
-            confidence_class=MatchConfidence.LOW,
-            status=ProductStatus.REVIEW_REQUIRED,
-            requires_review=True,
-            match_reasons=[reason],
-            conflict_reasons=[
-                f"{len(candidates)} possible WooCommerce matches found"
-            ],
-        )
-
-    # --------------------------------------------------------
-    # Product evaluation
-    # --------------------------------------------------------
-
+    # ----------------------------------------------------------- scoring
     def _evaluate(
         self,
         supplier: NormalizedProduct,
@@ -611,300 +306,279 @@ class MatchingEngine:
         match_type: str,
         sku_linked: bool,
     ) -> MatchResult:
+        """Score one supplier/WOOBE pair and decide its outcome."""
+        high, low = self.thresholds["high"], self.thresholds["low"]
+        conflicts = self._attributes_conflict(supplier, woobe)
+        attr_conflict = bool(conflicts)  # size, colour, brand or model differ
 
-        high = self.thresholds["high"]
-        low = self.thresholds["low"]
-
-        conflicts = self._attributes_conflict(
-            supplier,
-            woobe,
-        )
-
-        sku_score, sku_cond, sku_note = score_sku(
-            supplier.sku_normalized,
-            woobe.sku_normalized,
-        )
-
+        sku_score, sku_cond, sku_note = score_sku(supplier.sku_normalized, woobe.sku_normalized)
         name_score, name_cond, name_note = score_name(
-            supplier.title_normalized,
-            woobe.title_normalized,
-            bool(conflicts),
+            supplier.title_normalized, woobe.title_normalized, bool(conflicts)
         )
-
-        reasons = [
-            f"SKU: {sku_note}",
-            f"Name: {name_note}",
-        ]
+        reasons = [f"SKU: {sku_note}", f"Name: {name_note}"]
 
         if sku_score is None:
-
+            # No SKU on one side: never automatic (FR-REC-09)
             final = min(name_score, high - 1)
-
-            reasons.append(
-                "Missing SKU on one side: manual review required"
-            )
-
+            reasons.append("No SKU on one side, so the match is never automatic")
         else:
             final = (sku_score + name_score) / 2.0
-
         final = float(_round_half_up(final))
 
         if conflicts:
+            final = min(final, high - 1)  # an attribute conflict blocks automatic acceptance
+        if (
+            getattr(woobe, "is_duplicate_sku", False)
+            and not (sku_linked and sku_cond == "AND")
+        ):
             final = min(final, high - 1)
+            conflicts.append("WOOBE SKU is duplicated")
 
-        if getattr(woobe, "is_duplicate_sku", False):
-            final = min(final, high - 1)
-            conflicts.append("WooCommerce SKU is duplicated")
-
-        reasons.append(
-            f"Final confidence: {final:.0f}"
+        medium = self.thresholds["medium"]
+        sku_true = sku_score is not None and sku_score >= medium
+        name_true = name_score >= medium
+        duplicate_woobe = bool(getattr(woobe, "is_duplicate_sku", False)) and not (
+            sku_linked and sku_cond == "AND"
         )
 
-        common = {
-            "supplier_product": supplier,
-            "match_type": match_type,
-            "confidence_score": final,
-            "confidence_class": self._score_to_class(final),
-            "sku_score": sku_score,
-            "name_score": name_score,
-            "sku_condition": sku_cond,
-            "name_condition": name_cond,
-            "match_reasons": reasons,
-            "conflict_reasons": conflicts,
-        }
+        reasons.append(f"Final confidence {final:.0f} = average of SKU score and Name score")
+        # Exact SKU is trusted (client feedback): it keeps its place in the Very high band
+        if (self.trust_exact_sku and sku_cond == "AND" and not conflicts and not duplicate_woobe
+                and final < self.thresholds["very_high"]):
+            final = 100.0
+            reasons.append("Exact SKU match is trusted, so the title difference does not lower it")
+        # A fuzzy SKU or fuzzy name is a Possible match: never lost, at least Low (reaches review).
+        # A name match that only differs by size or colour is a new variation, not a match.
+        if final < low and (sku_true or (name_true and not conflicts)):
+            final = float(low)
+            reasons.append("Possible match: the SKU or the name matches, so it is sent to review")
 
-        # High-confidence matches
-        if final >= high:
+        if sku_cond == "AND" and final >= high and not conflicts and not duplicate_woobe:
+            label = LABEL_EXACT
+        elif sku_true and name_true:
+            label = LABEL_STRONG
+        elif sku_true or name_true:
+            label = LABEL_POSSIBLE
+        else:
+            label = LABEL_NONE
+        if attr_conflict and label == LABEL_STRONG:
+            label = LABEL_POSSIBLE  # a size, colour, brand or model difference is never "strong"
+        reasons.append(label)
 
-            price_type = self._compare_prices(
-                supplier,
-                woobe,
-            )
+        common = dict(
+            supplier_product=supplier,
+            match_type=match_type,
+            match_label=label,
+            confidence_score=final,
+            confidence_class=self._score_to_class(final),
+            sku_score=sku_score,
+            name_score=name_score,
+            sku_condition=sku_cond,
+            name_condition=name_cond,
+            match_reasons=reasons,
+            conflict_reasons=conflicts,
+        )
 
+        if sku_linked and sku_cond == "AND" and not duplicate_woobe:
+            price_type = self._compare_prices(supplier, woobe)
             changed = price_type not in (
                 PriceChangeType.PRICE_UNCHANGED,
                 PriceChangeType.NO_PRICE_DATA,
             )
-
-            if changed and self._price_jump_exceeded(
-                supplier,
-                woobe,
-            ):
-                return MatchResult(
-                    woobe_product=woobe,
-                    price_change_type=price_type,
-                    status=ProductStatus.REVIEW_REQUIRED,
-                    requires_review=True,
-                    price_jump_exceeded=True,
-                    **common,
-                )
-
+            reasons.append("Exact SKU: supplier prices are synchronized automatically")
             return MatchResult(
                 woobe_product=woobe,
                 price_change_type=price_type,
-                status=(
-                    ProductStatus.PRICE_CHANGED
-                    if changed
-                    else ProductStatus.UNCHANGED
-                ),
+                status=ProductStatus.PRICE_CHANGED if changed else ProductStatus.UNCHANGED,
                 **common,
             )
 
-        # Medium and Low confidence
-        if final >= low:
+        if not sku_linked and attr_conflict and not sku_true:
+            # Different SKU AND a different size, colour, brand or model: another variant or
+            # product, not a match. (Full variation matching is task T-116.)
+            common["match_label"] = LABEL_NONE
+            common["match_reasons"] = reasons + ["Different attribute and no SKU link: treated as a new product"]
+            return MatchResult(status=ProductStatus.NEW, **common)
 
+        if final >= high:
+            price_type = self._compare_prices(supplier, woobe)
+            changed = price_type not in (PriceChangeType.PRICE_UNCHANGED, PriceChangeType.NO_PRICE_DATA)
+            if changed and self._price_jump_exceeded(supplier, woobe):
+                return MatchResult(
+                    woobe_product=woobe, price_change_type=price_type,
+                    status=ProductStatus.REVIEW_REQUIRED, requires_review=True,
+                    price_jump_exceeded=True, **common,
+                )
             return MatchResult(
-                woobe_product=woobe,
-                status=ProductStatus.REVIEW_REQUIRED,
-                requires_review=True,
+                woobe_product=woobe, price_change_type=price_type,
+                status=ProductStatus.PRICE_CHANGED if changed else ProductStatus.UNCHANGED,
                 **common,
             )
-
-        # SKU-linked but conflicting products must not be
-        # incorrectly created as new products.
+        if final >= low:  # Medium and Low go to a person
+            return MatchResult(
+                woobe_product=woobe, status=ProductStatus.REVIEW_REQUIRED,
+                requires_review=True, **common,
+            )
         if sku_linked:
+            # The SKU says "same product" but the rest disagrees: do not create a
+            # duplicate listing and do not update (FR-REC-06).
+            return MatchResult(woobe_product=woobe, status=ProductStatus.UNMATCHED, **common)
+        common["match_reasons"] = reasons + ["No reliable counterpart found in the WOOBE catalog"]
+        return MatchResult(status=ProductStatus.NEW, **common)
 
-            return MatchResult(
-                woobe_product=woobe,
-                status=ProductStatus.UNMATCHED,
-                **common,
-            )
+    # ------------------------------------------------------------- match
+    def match_one(self, supplier: NormalizedProduct) -> MatchResult:
+        """Match a single supplier product against the indexed WOOBE catalog."""
 
-        # No reliable counterpart
-        common["match_reasons"].append(
-            "No reliable counterpart found in the WooCommerce catalogue"
-        )
-
-        return MatchResult(
-            status=ProductStatus.NEW,
-            **common,
-        )
-
-    # --------------------------------------------------------
-    # Main matching function
-    # --------------------------------------------------------
-
-    def match_one(
-        self,
-        supplier: NormalizedProduct,
-    ) -> MatchResult:
-
-        # Priority 0: duplicate supplier SKU
+        # Priority 0 - duplicate SKU in the supplier file
         if getattr(supplier, "is_duplicate_sku", False):
-
             return MatchResult(
-                supplier_product=supplier,
-                match_type="DUPLICATE_SKU",
-                confidence_score=0.0,
-                confidence_class=MatchConfidence.VERY_LOW,
-                status=ProductStatus.DUPLICATE_SKU,
-                requires_review=True,
-                match_reasons=[
-                    "Duplicate SKU detected in supplier file"
-                ],
+                supplier_product=supplier, match_type="DUPLICATE_SKU", match_label=LABEL_NONE,
+                confidence_score=0.0, confidence_class=MatchConfidence.VERY_LOW,
+                status=ProductStatus.DUPLICATE_SKU, requires_review=True,
+                match_reasons=["Duplicate SKU detected in supplier file"],
             )
 
-        # Priority 1: SKU matching
-        candidates, route = self._sku_candidates(supplier)
-
-        if len(candidates) == 1:
-
-            return self._evaluate(
-                supplier,
-                candidates[0],
-                route,
-                sku_linked=True,
-            )
-
-        if len(candidates) > 1:
-
-            return self._ambiguous_result(
-                supplier,
-                candidates,
-                route,
-                f"SKU '{supplier.sku}' matches multiple WooCommerce products",
-            )
-
-        # Priority 2: exact name
-        woobe = None
-        match_type = "NONE"
-
-        if supplier.title_normalized:
-
-            same_name = self._name_index.get(
-                supplier.title_normalized,
-                [],
-            )
-
-            if len(same_name) == 1:
-                woobe = same_name[0]
-                match_type = "EXACT_NAME"
-
-            elif len(same_name) > 1:
-
-                return self._ambiguous_result(
-                    supplier,
-                    same_name,
-                    "EXACT_NAME",
-                    "Multiple WooCommerce products have the same name",
+        if self.matching_method == "EXACT_SKU":
+            exact = self._sku_index.get(supplier.sku_normalized, []) if supplier.sku_normalized else []
+            if len(exact) == 1:
+                return self._evaluate(supplier, exact[0], "EXACT_SKU", sku_linked=True)
+            if len(exact) > 1:
+                return MatchResult(
+                    supplier_product=supplier, match_type="EXACT_SKU", match_label=LABEL_POSSIBLE,
+                    confidence_score=60.0, confidence_class=MatchConfidence.LOW,
+                    status=ProductStatus.REVIEW_REQUIRED, requires_review=True,
+                    match_reasons=[f"Exact SKU '{supplier.sku}' matches {len(exact)} WOOBE records"],
+                    conflict_reasons=["Multiple WOOBE products share this SKU"],
                 )
-
-        # Priority 3: identity matching
-        if woobe is None and supplier.identity_key:
-
-            same_identity = self._identity_index.get(
-                supplier.identity_key,
-                [],
-            )
-
-            if len(same_identity) == 1:
-                woobe = same_identity[0]
-                match_type = "NAME_ATTRIBUTES"
-
-            elif len(same_identity) > 1:
-
-                return self._ambiguous_result(
-                    supplier,
-                    same_identity,
-                    "NAME_ATTRIBUTES",
-                    "Multiple products have the same identity",
-                )
-
-        # Priority 4: conservative fuzzy matching
-        if (
-            woobe is None
-            and supplier.title_normalized
-            and self._titles
-        ):
-
-            hits = process.extract(
-                supplier.title_normalized,
-                self._titles,
-                scorer=fuzz.token_sort_ratio,
-                limit=2,
-                score_cutoff=self.fuzzy_threshold,
-            )
-
-            if hits:
-
-                best = hits[0]
-                best_index = best[2]
-
-                # Do not automatically select between
-                # two similarly scored products.
-                if len(hits) > 1:
-
-                    second = hits[1]
-
-                    if best[1] - second[1] < FUZZY_AMBIGUITY_GAP:
-
-                        return self._ambiguous_result(
-                            supplier,
-                            [
-                                self._title_products[best[2]],
-                                self._title_products[second[2]],
-                            ],
-                            "FUZZY",
-                            "Multiple possible product matches",
-                        )
-
-                woobe = self._title_products[best_index]
-                match_type = "FUZZY"
-
-        # No counterpart found
-        if woobe is None:
-
             return MatchResult(
-                supplier_product=supplier,
-                match_type="NONE",
-                confidence_score=0.0,
-                confidence_class=MatchConfidence.VERY_LOW,
+                supplier_product=supplier, match_type="NONE", match_label=LABEL_NONE,
+                confidence_score=0.0, confidence_class=MatchConfidence.VERY_LOW,
                 status=ProductStatus.NEW,
-                match_reasons=[
-                    "No reliable match found in WooCommerce catalogue"
-                ],
+                match_reasons=["No exact SKU match found in WOOBE catalog"],
             )
 
-        return self._evaluate(
-            supplier,
-            woobe,
-            match_type,
-            sku_linked=False,
-        )
+        if self.matching_method == "EXACT_NAME":
+            if supplier.title:
+                supplier_name = str(supplier.title).strip().lower()
+                matches = [
+                    p for p in self._all_woobe
+                    if p.title and str(p.title).strip().lower() == supplier_name
+                ]
+                if len(matches) == 1:
+                    result = self._evaluate(supplier, matches[0], "EXACT_NAME", sku_linked=False)
+                    if result.conflict_reasons:
+                        return result.model_copy(update={
+                            "confidence_score": 100.0,
+                            "confidence_class": MatchConfidence.VERY_HIGH,
+                            "requires_review": True,
+                            "status": ProductStatus.REVIEW_REQUIRED,
+                        })
+                    price_type = self._compare_prices(supplier, matches[0])
+                    changed = price_type not in (
+                        PriceChangeType.PRICE_UNCHANGED,
+                        PriceChangeType.NO_PRICE_DATA,
+                    )
+                    return result.model_copy(update={
+                        "confidence_score": 100.0,
+                        "confidence_class": MatchConfidence.VERY_HIGH,
+                        "match_label": LABEL_EXACT,
+                        "requires_review": False,
+                        "status": ProductStatus.PRICE_CHANGED if changed else ProductStatus.UNCHANGED,
+                        "price_change_type": price_type,
+                        "match_reasons": result.match_reasons + ["Exact product name match is trusted"],
+                    })
+                if len(matches) > 1:
+                    return MatchResult(
+                        supplier_product=supplier, match_type="EXACT_NAME", match_label=LABEL_POSSIBLE,
+                        confidence_score=60.0, confidence_class=MatchConfidence.LOW,
+                        status=ProductStatus.REVIEW_REQUIRED, requires_review=True,
+                        match_reasons=[f"Exact name '{supplier.title}' matches {len(matches)} WOOBE records"],
+                        conflict_reasons=["Multiple WOOBE products have this name"],
+                    )
+            return MatchResult(
+                supplier_product=supplier, match_type="NONE", match_label=LABEL_NONE,
+                confidence_score=0.0, confidence_class=MatchConfidence.VERY_LOW,
+                status=ProductStatus.NEW,
+                match_reasons=["No exact product name match found in WOOBE catalog"],
+            )
 
-    # --------------------------------------------------------
-    # Match all supplier products
-    # --------------------------------------------------------
+        # Priority 1 - normalized/fuzzy mode uses the existing SKU and title cascade
+        candidates, route = self._sku_candidates(supplier)
+        if len(candidates) == 1:
+            return self._evaluate(supplier, candidates[0], route, sku_linked=True)
+        if len(candidates) > 1:
+            return MatchResult(
+                supplier_product=supplier, match_type=route, match_label=LABEL_POSSIBLE,
+                confidence_score=60.0, confidence_class=MatchConfidence.LOW,
+                status=ProductStatus.REVIEW_REQUIRED, requires_review=True,
+                match_reasons=[f"SKU '{supplier.sku}' matches {len(candidates)} WOOBE records"],
+                conflict_reasons=["Multiple WOOBE products share this SKU"],
+            )
+
+        # Priorities 2-3 - no SKU link: look for a counterpart by name
+        woobe: Optional[NormalizedProduct] = None
+        match_type = "NONE"
+        if supplier.title_normalized:
+            same_name = self._name_index.get(supplier.title_normalized, [])
+            if len(same_name) == 1:
+                woobe, match_type = same_name[0], "EXACT_NAME"
+        if woobe is None and supplier.identity_key:
+            same_identity = self._identity_index.get(supplier.identity_key, [])
+            if len(same_identity) == 1:
+                woobe, match_type = same_identity[0], "NAME_ATTRIBUTES"
+
+        # Priority 4 - variation-level matching: TODO (task T-116), needs parent_sku data.
+
+        # Priority 5 - fuzzy title search. The title alone is never trusted: the best few title
+        # candidates are scored together with their SKU, and the best overall result is kept.
+        # Ties are broken by catalogue order, so the same files always give the same result.
+        if woobe is None and supplier.title_normalized and self._titles:
+            best: Optional[MatchResult] = None
+            for _name, _ratio, i in process.extract(
+                supplier.title_normalized, self._titles,
+                scorer=fuzz.token_sort_ratio, limit=_TOP_CANDIDATES,
+            ):
+                result = self._evaluate(supplier, self._title_products[i], "FUZZY", sku_linked=False)
+                if best is None or (result.confidence_score, result.name_score or 0.0) > (
+                    best.confidence_score, best.name_score or 0.0
+                ):
+                    best = result
+            if best is not None:
+                return best
+
+        if woobe is None:
+            return MatchResult(
+                supplier_product=supplier, match_type="NONE", match_label=LABEL_NONE,
+                confidence_score=0.0, confidence_class=MatchConfidence.VERY_LOW,
+                status=ProductStatus.NEW,
+                match_reasons=["No reliable match found in WOOBE catalog"],
+            )
+        return self._evaluate(supplier, woobe, match_type, sku_linked=False)
 
     def match_all(
         self,
         supplier_products: list[NormalizedProduct],
         woobe_products: list[NormalizedProduct],
     ) -> list[MatchResult]:
-
+        """Match every supplier product against the WOOBE catalog."""
         self.build_indexes(woobe_products)
-
-        return [
-            self.match_one(product)
-            for product in supplier_products
-        ]
+        results: list[MatchResult] = []
+        for supplier in supplier_products:
+            exact = (
+                self._sku_index.get(supplier.sku_normalized, [])
+                if supplier.sku_normalized
+                else []
+            )
+            if (
+                not supplier.is_duplicate_sku
+                and len(exact) > 1
+                and self.matching_method != "EXACT_NAME"
+            ):
+                results.extend(
+                    self._evaluate(supplier, product, "EXACT_SKU", sku_linked=True)
+                    for product in exact
+                )
+            else:
+                results.append(self.match_one(supplier))
+        return results

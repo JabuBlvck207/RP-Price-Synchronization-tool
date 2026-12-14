@@ -16,6 +16,11 @@ from app.utils.normalization import (
 )
 
 
+def _is_supplier(record: ProductRecord) -> bool:
+    source = getattr(record, "source", None)
+    return str(getattr(source, "value", source) or "").strip().lower() == "supplier"
+
+
 class ProductNormalizer:
     """Converts raw ProductRecords into NormalizedProducts and flags issues."""
 
@@ -38,6 +43,12 @@ class ProductNormalizer:
         errors: list[str] = []
         if not sku_norm and not title_norm:
             errors.append("Missing both SKU and product title")
+        elif not sku_norm:
+            # FR-VAL-05: flagged, and never updated automatically (FR-REC-09)
+            errors.append("Missing SKU")
+        if _is_supplier(record) and record.regular_price is None:
+            # The supplier row cannot update a price it does not have
+            errors.append("Missing regular price")
         if record.regular_price is not None and record.regular_price < 0:
             errors.append("Negative regular price")
         if record.sale_price is not None and record.sale_price < 0:

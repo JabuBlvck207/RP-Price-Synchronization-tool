@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import Iterable, Optional
 
 
 # Common size abbreviations
@@ -40,6 +40,23 @@ def normalize_sku(sku: Optional[str]) -> Optional[str]:
         return None
     s = re.sub(r"\s+", "", s)  # remove all whitespace inside SKU
     return s.upper()
+
+
+def find_parent_sku_by_prefix(
+    sku: Optional[str], parent_skus: Iterable[str]
+) -> Optional[str]:
+    """Find the longest parent SKU followed by a hyphen suffix in a variation SKU."""
+    normalized_sku = normalize_sku(sku)
+    if not normalized_sku:
+        return None
+    return next(
+        (
+            parent_sku
+            for parent_sku in sorted(parent_skus, key=len, reverse=True)
+            if normalized_sku.startswith(f"{parent_sku}-")
+        ),
+        None,
+    )
 
 
 def normalize_name(name: Optional[str]) -> Optional[str]:

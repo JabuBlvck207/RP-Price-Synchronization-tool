@@ -17,7 +17,19 @@ export interface WizardState {
   woobeMapping: ColumnMapping;
   currentJob: JobResponse | null;
   results: JobResults | null;
+  matchingMethods: MatchingMethod[];
 }
+
+export type MatchingMethod =
+  | 'EXACT_SKU'
+  | 'FUZZY_SKU_AND_NAME'
+  | 'FUZZY_SKU_OR_NAME';
+
+const ALL_MATCHING_METHODS: MatchingMethod[] = [
+  'EXACT_SKU',
+  'FUZZY_SKU_AND_NAME',
+  'FUZZY_SKU_OR_NAME',
+];
 
 @Injectable({ providedIn: 'root' })
 export class ReconciliationStateService {
@@ -31,6 +43,7 @@ export class ReconciliationStateService {
     woobeMapping: {},
     currentJob: null,
     results: null,
+    matchingMethods: [...ALL_MATCHING_METHODS],
   });
 
   // Public readonly signals
@@ -43,6 +56,7 @@ export class ReconciliationStateService {
   readonly woobeMapping = computed(() => this.state().woobeMapping);
   readonly currentJob = computed(() => this.state().currentJob);
   readonly results = computed(() => this.state().results);
+  readonly matchingMethods = computed(() => this.state().matchingMethods);
   readonly stats = computed(() => this.state().results?.stats ?? this.state().currentJob?.stats ?? null);
 
   readonly canProceedToMapping = computed(
@@ -51,8 +65,9 @@ export class ReconciliationStateService {
 
   readonly canStartReconciliation = computed(() => {
     const s = this.state();
-    return !!s.supplierFile && !!s.woobeFile;
+    return !!s.supplierFile && !!s.woobeFile && s.matchingMethods.length > 0;
   });
+  readonly hasMatchingMethods = computed(() => this.state().matchingMethods.length > 0);
 
   setStep(step: number) {
     this.state.update((s) => ({ ...s, step }));
@@ -92,6 +107,15 @@ export class ReconciliationStateService {
     this.state.update((s) => ({ ...s, results }));
   }
 
+  toggleMatchingMethod(matchingMethod: MatchingMethod) {
+    this.state.update((s) => ({
+      ...s,
+      matchingMethods: s.matchingMethods.includes(matchingMethod)
+        ? s.matchingMethods.filter((method) => method !== matchingMethod)
+        : [...s.matchingMethods, matchingMethod],
+    }));
+  }
+
   reset() {
     this.state.set({
       step: 0,
@@ -103,6 +127,7 @@ export class ReconciliationStateService {
       woobeMapping: {},
       currentJob: null,
       results: null,
+      matchingMethods: [...ALL_MATCHING_METHODS],
     });
   }
 }

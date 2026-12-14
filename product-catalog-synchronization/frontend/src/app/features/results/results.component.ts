@@ -10,7 +10,12 @@ import { MatChipsModule } from '@angular/material/chips';
 import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { ApiService } from '../../core/services/api.service';
-import { JobResponse, JobResults, ReconciliationStats } from '../../core/models/reconciliation.models';
+import {
+  JobResponse,
+  JobResults,
+  ReconciliationStats,
+  ReviewItem,
+} from '../../core/models/reconciliation.models';
 
 @Component({
   selector: 'app-results',
@@ -56,11 +61,39 @@ import { JobResponse, JobResults, ReconciliationStats } from '../../core/models/
 
         <!-- Stats grid -->
         @if (stats(); as s) {
-          <div class="stats-grid">
-            <mat-card class="stat" style="--c:#3b82f6">
+          <div class="summary-title">Synchronization output</div>
+          <div class="output-stats">
+            <mat-card class="output-stat">
               <div class="num">{{ s.supplier_products | number }}</div>
-              <div class="lbl">Supplier Products</div>
+              <div class="lbl">Products processed</div>
             </mat-card>
+            <mat-card class="output-stat exact">
+              <div class="num">{{ (s.exact_sku_matches || 0) | number }}</div>
+              <div class="lbl">Exact SKU matches</div>
+            </mat-card>
+            <mat-card class="output-stat fuzzy">
+              <div class="num">{{ (s.fuzzy_sku_and_name_matches || 0) | number }}</div>
+              <div class="lbl">Fuzzy SKU &amp;&amp; Name</div>
+            </mat-card>
+            <mat-card class="output-stat fuzzy">
+              <div class="num">{{ (s.fuzzy_sku_or_name_matches || 0) | number }}</div>
+              <div class="lbl">Fuzzy SKU OR Name</div>
+            </mat-card>
+            <mat-card class="output-stat warning">
+              <div class="num">{{ s.unmatched | number }}</div>
+              <div class="lbl">Unmatched products</div>
+            </mat-card>
+            <mat-card class="output-stat danger">
+              <div class="num">{{ (s.conflicting_matches || 0) | number }}</div>
+              <div class="lbl">Conflicting matches</div>
+            </mat-card>
+            <mat-card class="output-stat included">
+              <div class="num">{{ (s.products_in_output || 0) | number }}</div>
+              <div class="lbl">Products included in output</div>
+            </mat-card>
+          </div>
+
+          <div class="stats-grid">
             <mat-card class="stat" style="--c:#8b5cf6">
               <div class="num">{{ s.woobe_products | number }}</div>
               <div class="lbl">WOOBE Products</div>
@@ -94,8 +127,50 @@ import { JobResponse, JobResults, ReconciliationStats } from '../../core/models/
           <div class="meta-row">
             <span>Processing time: <strong>{{ s.processing_time_seconds }}s</strong></span>
             <span>Unchanged: <strong>{{ s.unchanged | number }}</strong></span>
-            <span>Unmatched: <strong>{{ s.unmatched | number }}</strong></span>
           </div>
+        }
+
+        @if (reviews().length) {
+          <mat-card class="reviews-card">
+            <h2>Review Price Changes</h2>
+            <div class="review-table-wrap">
+              <table class="review-table">
+                <thead>
+                  <tr>
+                    <th>Supplier SKU</th>
+                    <th>WOOBE SKU</th>
+                    <th>Supplier price</th>
+                    <th>Current price</th>
+                    <th>Review reason</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (review of reviews(); track review.supplier_row_index) {
+                    <tr>
+                      <td>{{ review.supplier_sku || '—' }}<small>{{ review.supplier_title }}</small></td>
+                      <td>{{ review.woobe_sku || 'No unique match' }}<small>{{ review.woobe_title }}</small></td>
+                      <td>{{ review.supplier_regular_price ?? '—' }}</td>
+                      <td>{{ review.woobe_regular_price ?? '—' }}</td>
+                      <td class="review-reason">{{ review.reason }}</td>
+                      <td>
+                        <button
+                          mat-stroked-button
+                          [disabled]="!review.can_approve || approvingRows().includes(review.supplier_row_index)"
+                          (click)="approveReview(review)">
+                          <mat-icon>check</mat-icon>
+                          Approve price
+                        </button>
+                        @if (!review.can_approve) {
+                          <small class="not-approvable">Needs a unique WOOBE match and a supplier price.</small>
+                        }
+                      </td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            </div>
+          </mat-card>
         }
 
         <!-- Downloads -->
@@ -114,7 +189,12 @@ import { JobResponse, JobResults, ReconciliationStats } from '../../core/models/
         <!-- Sample matches -->
         @if (results()?.matches_sample?.length) {
           <mat-card class="matches-card">
-            <h2>Sample Matches</h2>
+            <div class="section-heading">
+              <h2>Matched Products</h2>
+              @if (results()?.matching_method; as method) {
+                <span class="method-badge">{{ method.replace('_', ' ') }}</span>
+              }
+            </div>
             <table mat-table [dataSource]="results()!.matches_sample" class="match-table">
               <ng-container matColumnDef="sku">
                 <th mat-header-cell *matHeaderCellDef>SKU</th>
@@ -127,7 +207,7 @@ import { JobResponse, JobResults, ReconciliationStats } from '../../core/models/
               <ng-container matColumnDef="match_type">
                 <th mat-header-cell *matHeaderCellDef>Match Type</th>
                 <td mat-cell *matCellDef="let m">
-                  <span class="chip">{{ m.match_type }}</span>
+                  <span class="chip">{{ m.matched_by || m.match_type }}</span>
                 </td>
               </ng-container>
               <ng-container matColumnDef="confidence">
@@ -173,6 +253,31 @@ import { JobResponse, JobResults, ReconciliationStats } from '../../core/models/
         gap: 12px;
         margin-bottom: 16px;
       }
+      .summary-title {
+        margin: 0 0 12px;
+        color: #334155;
+        font-size: 1.05rem;
+        font-weight: 600;
+      }
+      .output-stats {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        gap: 12px;
+        margin-bottom: 20px;
+      }
+      .output-stat {
+        min-height: 100px;
+        padding: 16px;
+        border: 1px solid #e2e8f0;
+        box-shadow: none !important;
+      }
+      .output-stat .num { color: #0f172a; font-size: 1.65rem; font-weight: 700; }
+      .output-stat .lbl { margin-top: 5px; color: #64748b; font-size: .78rem; }
+      .output-stat.exact { border-top: 3px solid #2563eb; }
+      .output-stat.fuzzy { border-top: 3px solid #7c3aed; }
+      .output-stat.warning { border-top: 3px solid #d97706; }
+      .output-stat.danger { border-top: 3px solid #dc2626; }
+      .output-stat.included { border-top: 3px solid #059669; }
       .stat {
         padding: 16px;
         text-align: center;
@@ -245,12 +350,14 @@ export class ResultsComponent implements OnInit {
   job = signal<JobResponse | null>(null);
   results = signal<JobResults | null>(null);
   stats = signal<ReconciliationStats | null>(null);
+  reviews = signal<ReviewItem[]>([]);
+  approvingRows = signal<number[]>([]);
 
   displayedColumns = ['sku', 'title', 'match_type', 'confidence', 'status'];
 
   downloadFiles = [
-    { name: 'reconciliation_report.csv', label: 'Full Report' },
-    { name: 'woocommerce_updated.csv', label: 'Updated Catalog' },
+    { name: 'woocommerce_updated.csv', label: 'WooCommerce Update File' },
+    { name: 'reconciliation_report.csv', label: 'Full Match Report' },
     { name: 'price_changes.csv', label: 'Price Changes' },
     { name: 'new_products.csv', label: 'New Products' },
     { name: 'potentially_discontinued.csv', label: 'Discontinued' },
@@ -277,6 +384,7 @@ export class ResultsComponent implements OnInit {
               this.results.set(res);
               this.stats.set(res.stats);
               this.loading.set(false);
+              this.loadReviews();
             },
             error: () => this.loading.set(false),
           });
@@ -296,5 +404,29 @@ export class ResultsComponent implements OnInit {
 
   downloadUrl(fileName: string): string {
     return this.api.getDownloadUrl(this.jobId, fileName);
+  }
+
+  loadReviews() {
+    this.api.getJobReviews(this.jobId).subscribe({
+      next: (response) => this.reviews.set(response.reviews),
+      error: () => this.snack.open('Could not load review items', 'Close', { duration: 4000 }),
+    });
+  }
+
+  approveReview(review: ReviewItem) {
+    const rowIndex = review.supplier_row_index;
+    this.approvingRows.update((rows) => [...rows, rowIndex]);
+    this.api.approveJobReviews(this.jobId, [rowIndex]).subscribe({
+      next: (response) => {
+        this.stats.set(response.stats);
+        this.reviews.set(this.reviews().filter((item) => item.supplier_row_index !== rowIndex));
+        this.approvingRows.update((rows) => rows.filter((item) => item !== rowIndex));
+        this.snack.open('Price approved and catalog export updated', 'Close', { duration: 4000 });
+      },
+      error: (error) => {
+        this.approvingRows.update((rows) => rows.filter((item) => item !== rowIndex));
+        this.snack.open(error.error?.detail || 'Could not approve this price', 'Close', { duration: 5000 });
+      },
+    });
   }
 }
