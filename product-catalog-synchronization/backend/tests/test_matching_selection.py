@@ -58,12 +58,18 @@ def test_selected_matching_methods_filter_reports_and_updates(tmp_path, selected
     expected_counts = {
         "EXACT_SKU": int("EXACT_SKU" in selected_methods),
         "FUZZY_SKU_AND_NAME": int("FUZZY_SKU_AND_NAME" in selected_methods),
-        "FUZZY_SKU_OR_NAME": int("FUZZY_SKU_OR_NAME" in selected_methods),
+        "FUZZY_SKU_OR_NAME": (
+            1 + int("FUZZY_SKU_AND_NAME" not in selected_methods)
+            if "FUZZY_SKU_OR_NAME" in selected_methods
+            else 0
+        ),
     }
     assert result.stats.exact_sku_matches == expected_counts["EXACT_SKU"]
     assert result.stats.fuzzy_sku_and_name_matches == expected_counts["FUZZY_SKU_AND_NAME"]
     assert result.stats.fuzzy_sku_or_name_matches == expected_counts["FUZZY_SKU_OR_NAME"]
     assert result.stats.potentially_discontinued == 0
+    assert len(result.unmatched) == 3 - sum(expected_counts.values())
+    assert result.stats.new_products == 0
 
     with (output_dir / "reconciliation_report.csv").open(encoding="utf-8", newline="") as file:
         report = list(csv.DictReader(file))
@@ -76,7 +82,7 @@ def test_selected_matching_methods_filter_reports_and_updates(tmp_path, selected
     expected_updated = set()
     if "EXACT_SKU" in selected_methods:
         expected_updated.add("EX-100")
-    if "FUZZY_SKU_AND_NAME" in selected_methods:
+    if "FUZZY_SKU_AND_NAME" in selected_methods or "FUZZY_SKU_OR_NAME" in selected_methods:
         expected_updated.add("FUZ-200")
     assert updated_skus == expected_updated
     assert result.stats.products_in_output == len(expected_updated)

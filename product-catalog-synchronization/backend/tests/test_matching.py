@@ -154,6 +154,81 @@ def test_normalized_method_finds_normalized_name_match():
     assert result.match_type in {"EXACT_NAME", "NAME_ATTRIBUTES", "FUZZY"}
 
 
+def test_selected_exact_sku_does_not_fall_back_to_name_or_fuzzy_sku():
+    normalizer = ProductNormalizer()
+    matcher = MatchingEngine()
+    supplier = normalizer.normalize_dataset([
+        _make_record("supplier", "ABC-1234", "Same Widget", price=100.0)
+    ])
+    woobe = normalizer.normalize_dataset([
+        _make_record("woobe", "ABC-123", "Same Widget", price=90.0)
+    ])
+
+    result = matcher.match_all(
+        supplier, woobe, matching_methods=["EXACT_SKU"]
+    )[0]
+
+    assert result.status.value == "UNMATCHED"
+    assert result.woobe_product is None
+    assert result.matched_by is None
+
+
+def test_selected_fuzzy_and_requires_fuzzy_sku_and_name():
+    normalizer = ProductNormalizer()
+    matcher = MatchingEngine()
+    supplier = normalizer.normalize_dataset([
+        _make_record("supplier", "ABC-1234", "Different Widget", price=100.0)
+    ])
+    woobe = normalizer.normalize_dataset([
+        _make_record("woobe", "ABC-123", "Original Widget", price=90.0)
+    ])
+
+    result = matcher.match_all(
+        supplier, woobe, matching_methods=["FUZZY_SKU_AND_NAME"]
+    )[0]
+
+    assert result.status.value == "UNMATCHED"
+    assert result.woobe_product is None
+    assert result.matched_by is None
+
+
+def test_selected_fuzzy_or_name_accepts_name_only_match():
+    normalizer = ProductNormalizer()
+    matcher = MatchingEngine()
+    supplier = normalizer.normalize_dataset([
+        _make_record("supplier", "SUPPLIER-1", "Same Widget", price=100.0)
+    ])
+    woobe = normalizer.normalize_dataset([
+        _make_record("woobe", "CATALOG-9", "Same Widget", price=90.0)
+    ])
+
+    result = matcher.match_all(
+        supplier, woobe, matching_methods=["FUZZY_SKU_OR_NAME"]
+    )[0]
+
+    assert result.matched_by == "FUZZY_SKU_OR_NAME"
+    assert result.woobe_product is woobe[0]
+
+
+def test_selected_fuzzy_or_name_accepts_fuzzy_sku_only_match():
+    normalizer = ProductNormalizer()
+    matcher = MatchingEngine()
+    supplier = normalizer.normalize_dataset([
+        _make_record("supplier", "ABC-1234", "Different Widget", price=100.0)
+    ])
+    woobe = normalizer.normalize_dataset([
+        _make_record("woobe", "ABC-123", "Original Widget", price=90.0)
+    ])
+
+    result = matcher.match_all(
+        supplier, woobe, matching_methods=["FUZZY_SKU_OR_NAME"]
+    )[0]
+
+    assert result.matched_by == "FUZZY_SKU_OR_NAME"
+    assert result.woobe_product is woobe[0]
+    assert result.name_score < matcher.thresholds["medium"]
+
+
 if __name__ == "__main__":
     test_exact_sku_match()
     test_duplicate_sku()

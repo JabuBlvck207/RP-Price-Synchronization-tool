@@ -191,43 +191,40 @@ class ReconciliationEngine:
         supplier_norm = self.normalizer.normalize_dataset(supplier_records)
         woobe_norm = self.normalizer.normalize_dataset(woobe_records)
 
-        # 3. Match once using the existing priority cascade, then select which
-        # of its prioritized results are included in this synchronization.
+        # 3. Match using only the selected strategies. Keep the legacy cascade
+        # solely to avoid treating candidates from unselected strategies as discontinued.
         if matching_methods is not None:
             invalid_methods = set(matching_methods) - MATCHING_METHODS
             if invalid_methods or not matching_methods:
                 raise ValueError("matching_methods must contain one or more supported methods")
 
-        all_matches = self.matcher.match_all(supplier_norm, woobe_norm)
+            potential_matches = self.matcher.match_all(supplier_norm, woobe_norm)
+            all_matches = self.matcher.match_all(
+                supplier_norm, woobe_norm, matching_methods=matching_methods
+            )
+        else:
+            potential_matches = []
+            all_matches = self.matcher.match_all(supplier_norm, woobe_norm)
         matches: list[MatchResult] = []
         excluded_woobe_ids: set[int] = set()
         excluded_woobe_skus: set[str] = set()
+        if matching_methods is not None:
+            for potential_match in potential_matches:
+                potential_method = self._matching_method(potential_match)
+                if (
+                    potential_method
+                    and potential_method not in matching_methods
+                    and potential_match.woobe_product is not None
+                ):
+                    excluded_woobe_ids.add(potential_match.woobe_product.row_index)
+                    excluded_sku = _sku(potential_match.woobe_product)
+                    if excluded_sku:
+                        excluded_woobe_skus.add(excluded_sku)
+
         for match in all_matches:
-            matched_by = self._matching_method(match)
+            matched_by = match.matched_by or self._matching_method(match)
             if matched_by:
                 match = match.model_copy(update={"matched_by": matched_by})
-                if matching_methods is not None and matched_by not in matching_methods:
-                    if match.woobe_product is not None:
-                        excluded_woobe_ids.add(match.woobe_product.row_index)
-                        excluded_sku = _sku(match.woobe_product)
-                        if excluded_sku:
-                            excluded_woobe_skus.add(excluded_sku)
-                    match = match.model_copy(update={
-                        "woobe_product": None,
-                        "match_type": "NONE",
-                        "matched_by": None,
-                        "match_label": "No match found",
-                        "confidence_score": 0.0,
-                        "sku_score": None,
-                        "name_score": None,
-                        "sku_condition": None,
-                        "name_condition": None,
-                        "status": ProductStatus.UNMATCHED,
-                        "requires_review": False,
-                        "price_jump_exceeded": False,
-                        "match_reasons": ["No selected matching method found a counterpart"],
-                        "conflict_reasons": [],
-                    })
             matches.append(match)
 
         # 4. Classify results. Order matters: the first rule that applies wins.

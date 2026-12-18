@@ -305,6 +305,7 @@ class MatchingEngine:
         woobe: NormalizedProduct,
         match_type: str,
         sku_linked: bool,
+        trust_exact_sku: Optional[bool] = None,
     ) -> MatchResult:
         """Score one supplier/WOOBE pair and decide its outcome."""
         high, low = self.thresholds["high"], self.thresholds["low"]
@@ -343,8 +344,16 @@ class MatchingEngine:
 
         reasons.append(f"Final confidence {final:.0f} = average of SKU score and Name score")
         # Exact SKU is trusted (client feedback): it keeps its place in the Very high band
-        if (self.trust_exact_sku and sku_cond == "AND" and not conflicts and not duplicate_woobe
-                and final < self.thresholds["very_high"]):
+        should_trust_exact_sku = (
+            self.trust_exact_sku if trust_exact_sku is None else trust_exact_sku
+        )
+        if (
+            should_trust_exact_sku
+            and sku_cond == "AND"
+            and not conflicts
+            and not duplicate_woobe
+            and final < self.thresholds["very_high"]
+        ):
             final = 100.0
             reasons.append("Exact SKU match is trusted, so the title difference does not lower it")
         # A fuzzy SKU or fuzzy name is a Possible match: never lost, at least Low (reaches review).
@@ -560,9 +569,13 @@ class MatchingEngine:
         self,
         supplier_products: list[NormalizedProduct],
         woobe_products: list[NormalizedProduct],
+        matching_methods: Optional[list[str]] = None,
     ) -> list[MatchResult]:
         """Match every supplier product against the WOOBE catalog."""
         self.build_indexes(woobe_products)
+        if matching_methods is not None:
+            return self._match_selected_methods(supplier_products, matching_methods)
+
         results: list[MatchResult] = []
         for supplier in supplier_products:
             exact = (
@@ -581,4 +594,103 @@ class MatchingEngine:
                 )
             else:
                 results.append(self.match_one(supplier))
+        return results
+
+    def _match_selected_methods(
+        self,
+        supplier_products: list[NormalizedProduct],
+        matching_methods: list[str],
+    ) -> list[MatchResult]:
+        """Evaluate selected methods independently instead of filtering a cascade result."""
+        results: list[MatchResult] = []
+        medium = self.thresholds["medium"]
+
+        for supplier in supplier_products:
+            if getattr(supplier, "is_duplicate_sku", False):
+                results.append(self.match_one(supplier))
+                continue
+
+            exact = (
+                self._sku_index.get(supplier.sku_normalized, [])
+                if supplier.sku_normalized
+                else []
+            )
+            if exact and "EXACT_SKU" in matching_methods:
+                results.extend(
+                    self._evaluate(
+                        supplier, product, "EXACT_SKU", sku_linked=True
+                    ).model_copy(update={"matched_by": "EXACT_SKU"})
+                    for product in exact
+                )
+                continue
+
+            selected_match: Optional[MatchResult] = None
+            # Prefer the stricter AND result when both fuzzy methods are enabled.
+            for method in ("FUZZY_SKU_AND_NAME", "FUZZY_SKU_OR_NAME"):
+                if method not in matching_methods:
+                    continue
+
+                candidates: list[MatchResult] = []
+                for product in self._all_woobe:
+                    sku_score, sku_condition, _ = score_sku(
+                        supplier.sku_normalized, product.sku_normalized
+                    )
+                    if sku_condition == "AND":
+                        continue
+                    conflicts = self._attributes_conflict(supplier, product)
+                    name_score, _, _ = score_name(
+                        supplier.title_normalized,
+                        product.title_normalized,
+                        bool(conflicts),
+                    )
+                    fuzzy_sku_matches = (
+                        sku_score is not None
+                        and sku_score >= medium
+                    )
+                    name_matches = name_score >= medium
+
+                    if method == "FUZZY_SKU_AND_NAME":
+                        qualifies = fuzzy_sku_matches and name_matches
+                    else:
+                        qualifies = fuzzy_sku_matches or name_matches
+                    if not qualifies:
+                        continue
+
+                    candidates.append(
+                        self._evaluate(
+                            supplier,
+                            product,
+                            method,
+                            sku_linked=False,
+                            trust_exact_sku=False,
+                        ).model_copy(update={"matched_by": method})
+                    )
+
+                if candidates:
+                    selected_match = max(
+                        candidates,
+                        key=lambda candidate: (
+                            candidate.confidence_score,
+                            candidate.name_score or 0.0,
+                            candidate.sku_score or 0.0,
+                        ),
+                    )
+                    break
+
+            if selected_match is not None:
+                results.append(selected_match)
+            else:
+                results.append(
+                    MatchResult(
+                        supplier_product=supplier,
+                        match_type="NONE",
+                        match_label=LABEL_NONE,
+                        confidence_score=0.0,
+                        confidence_class=MatchConfidence.VERY_LOW,
+                        status=ProductStatus.UNMATCHED,
+                        match_reasons=[
+                            "No selected matching method found a counterpart"
+                        ],
+                    )
+                )
         return results
